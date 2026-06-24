@@ -44,6 +44,16 @@ if get_option('esdm-server').enabled()
 			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
 		)
 
+	rpc_get_seed_retry_regression_test = executable(
+			'rpc_get_seed_retry_regression_test',
+			[
+				'rpc_get_seed_retry_regression_test.c',
+				files('../../service-rpc/service/unpriv_access.pb-c.c')
+			],
+			include_directories: include_dirs_client,
+			dependencies: [ dependencies_client ]
+		)
+
 	rpc_status_test = executable(
 			'rpc_status_test',
 			[ esdm_tester_common, 'rpc_status_test.c' ],
@@ -91,6 +101,10 @@ if get_option('esdm-server').enabled()
 
 	test('RPC call get_seed_test', rpc_get_seed_test,
 		env: [ tester_esdm_env ],
+		is_parallel: false)
+
+	test('RPC call get_seed_retry_regression_test',
+		rpc_get_seed_retry_regression_test,
 		is_parallel: false)
 
 	test('RPC call status_test', rpc_status_test,
