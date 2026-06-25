@@ -18,6 +18,7 @@
  * DAMAGE.
  */
 
+#include "atomic.h"
 #include "build_bug_on.h"
 #include "config.h"
 #include "esdm_config.h"
@@ -34,7 +35,7 @@
 struct esdm_config {
 	uint32_t esdm_es_cpu_entropy_rate_bits;
 	uint32_t esdm_es_jent_entropy_rate_bits;
-	uint32_t esdm_es_irq_entropy_rate_bits;
+	atomic_t esdm_es_irq_entropy_rate_bits;
 	uint32_t esdm_es_krng_entropy_rate_bits;
 	uint32_t esdm_es_sched_entropy_rate_bits;
 	uint32_t esdm_es_hwrand_entropy_rate_bits;
@@ -73,7 +74,7 @@ static struct esdm_config esdm_config = {
 	/*
 	 * See documentation of ESDM_IRQ_ENTROPY_RATE
 	 */
-	.esdm_es_irq_entropy_rate_bits = ESDM_IRQ_ENTROPY_RATE,
+	.esdm_es_irq_entropy_rate_bits = ATOMIC_INIT(ESDM_IRQ_ENTROPY_RATE),
 
 	/*
 	 * See documentation of ESDM_KERNEL_RNG_ENTROPY_RATE
@@ -181,13 +182,13 @@ void esdm_config_es_jent_async_enabled_set(int setting)
 DSO_PUBLIC
 uint32_t esdm_config_es_irq_entropy_rate(void)
 {
-	return esdm_config.esdm_es_irq_entropy_rate_bits;
+	return (uint32_t)atomic_read(&esdm_config.esdm_es_irq_entropy_rate_bits);
 }
 
 DSO_PUBLIC
 void esdm_config_es_irq_entropy_rate_set(uint32_t ent)
 {
-	uint32_t val = esdm_config_entropy_rate_max(ent);
+	uint32_t old, val = esdm_config_entropy_rate_max(ent);
 
 	/*
 	 * Due to dependencies between both entropy sources, it is not
@@ -196,7 +197,13 @@ void esdm_config_es_irq_entropy_rate_set(uint32_t ent)
 	if (val > 0)
 		esdm_config_es_sched_entropy_rate_set(0);
 
-	esdm_config.esdm_es_irq_entropy_rate_bits = val;
+	esdm_irq_cache_write_lock();
+	old = (uint32_t)atomic_read(&esdm_config.esdm_es_irq_entropy_rate_bits);
+	atomic_set(&esdm_config.esdm_es_irq_entropy_rate_bits, (int)val);
+	if (val < old)
+		esdm_irq_cache_invalidate_locked();
+	esdm_irq_cache_write_unlock();
+
 	esdm_es_add_entropy();
 }
 
@@ -434,10 +441,15 @@ int esdm_config_init(void)
 		esdm_config_entropy_rate_max(
 			esdm_config.esdm_es_sched_entropy_rate_bits);
 	complete_entropy_rate += esdm_config.esdm_es_sched_entropy_rate_bits;
-	esdm_config.esdm_es_irq_entropy_rate_bits =
-		esdm_config_entropy_rate_max(
-			esdm_config.esdm_es_irq_entropy_rate_bits);
-	complete_entropy_rate += esdm_config.esdm_es_irq_entropy_rate_bits;
+	{
+		uint32_t irq_entropy_rate = esdm_config_entropy_rate_max(
+			(uint32_t)atomic_read(
+				&esdm_config.esdm_es_irq_entropy_rate_bits));
+
+		atomic_set(&esdm_config.esdm_es_irq_entropy_rate_bits,
+			   (int)irq_entropy_rate);
+		complete_entropy_rate += irq_entropy_rate;
+	}
 	esdm_config.esdm_es_hwrand_entropy_rate_bits =
 		esdm_config_entropy_rate_max(
 			esdm_config.esdm_es_hwrand_entropy_rate_bits);

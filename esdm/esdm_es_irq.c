@@ -50,6 +50,12 @@ static DEFINE_MUTEX_UNLOCKED(irq_mutex);
 #if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
 static struct esdm_es_buf irq_buf;
 static bool irq_buf_alloced = false;
+/*
+ * Serialises access to cached IRQ entropy blocks. Readers cover both serving
+ * cached blocks and monitor fills so configuration-driven invalidation can
+ * atomically update policy and flush stale cache contents.
+ */
+static DEFINE_MUTEX_UNLOCKED(irq_buf_mutex);
 
 static void esdm_irq_buf_fill(struct entropy_es *eb_es,
 			      uint32_t requested_bits, void *ctx);
@@ -70,10 +76,34 @@ static void esdm_irq_finalize(void)
 	mutex_unlock(&irq_mutex);
 
 #if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	esdm_irq_cache_write_lock();
 	if (irq_buf_alloced) {
 		esdm_es_buf_free(&irq_buf);
 		irq_buf_alloced = false;
 	}
+	esdm_irq_cache_write_unlock();
+#endif
+}
+
+void esdm_irq_cache_write_lock(void)
+{
+#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	mutex_lock(&irq_buf_mutex);
+#endif
+}
+
+void esdm_irq_cache_invalidate_locked(void)
+{
+#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	if (irq_buf_alloced)
+		esdm_es_buf_reset(&irq_buf);
+#endif
+}
+
+void esdm_irq_cache_write_unlock(void)
+{
+#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	mutex_unlock(&irq_buf_mutex);
 #endif
 }
 
@@ -247,12 +277,14 @@ static int esdm_irq_initialize(void)
 		ESDM_ES_IRQ_MAX_KERNEL_RNG_ENTROPY);
 
 #if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	esdm_irq_cache_write_lock();
 	if (irq_buf_alloced) {
 		esdm_es_buf_reset(&irq_buf);
 	} else if (esdm_es_buf_alloc(&irq_buf, ESDM_IRQ_ENTROPY_BLOCKS,
 				     "Interrupt") == 0) {
 		irq_buf_alloced = true;
 	}
+	esdm_irq_cache_write_unlock();
 #endif
 
 	esdm_es_add_entropy();
@@ -302,13 +334,17 @@ static int esdm_irq_seed_monitor(void)
 
 	ent = esdm_irq_entropylevel(esdm_security_strength());
 
-	if (!esdm_config_es_irq_entropy_rate())
+#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	mutex_reader_lock(&irq_buf_mutex);
+
+	if (!esdm_config_es_irq_entropy_rate()) {
+		mutex_reader_unlock(&irq_buf_mutex);
 		return 0;
+	}
 
 	if (ent >= esdm_config_es_irq_entropy_rate()) {
 		esdm_logger(LOGGER_DEBUG, LOGGER_C_ES,
 			    "Full entropy of interrupt ES detected\n");
-#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
 		if (irq_buf_alloced) {
 			uint32_t requested_bits =
 				esdm_get_seed_entropy_osr(false, true);
@@ -318,11 +354,21 @@ static int esdm_irq_seed_monitor(void)
 		} else {
 			esdm_es_add_entropy();
 		}
-#else
-		esdm_es_add_entropy();
-#endif
 		esdm_test_seed_entropy(ent);
 	}
+
+	mutex_reader_unlock(&irq_buf_mutex);
+#else
+	if (!esdm_config_es_irq_entropy_rate())
+		return 0;
+
+	if (ent >= esdm_config_es_irq_entropy_rate()) {
+		esdm_logger(LOGGER_DEBUG, LOGGER_C_ES,
+			    "Full entropy of interrupt ES detected\n");
+		esdm_es_add_entropy();
+		esdm_test_seed_entropy(ent);
+	}
+#endif
 
 	return 0;
 }
@@ -392,7 +438,12 @@ static void esdm_irq_buf_fill(struct entropy_es *eb_es,
 static void esdm_irq_get(struct entropy_es *eb_es, uint32_t requested_bits,
 			 bool __unused unused)
 {
-	if (esdm_es_buf_try_get(&irq_buf, eb_es, requested_bits))
+	bool served;
+
+	mutex_reader_lock(&irq_buf_mutex);
+	served = esdm_es_buf_try_get(&irq_buf, eb_es, requested_bits);
+	mutex_reader_unlock(&irq_buf_mutex);
+	if (served)
 		return;
 
 	esdm_irq_get_sync(eb_es, requested_bits);
@@ -406,6 +457,64 @@ static void esdm_irq_get(struct entropy_es *eb_es, uint32_t requested_bits,
 	esdm_irq_get_sync(eb_es, requested_bits);
 }
 
+#endif
+
+#ifdef ESDM_TESTMODE
+int esdm_irq_cache_prime_for_test(const uint8_t *seed, size_t seed_len,
+				  uint32_t requested_bits, uint32_t e_bits)
+{
+#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	unsigned int i;
+	size_t copy_len;
+
+	if (!seed || !seed_len)
+		return -EINVAL;
+
+	esdm_irq_cache_write_lock();
+	if (!irq_buf_alloced) {
+		if (esdm_es_buf_alloc(&irq_buf, ESDM_IRQ_ENTROPY_BLOCKS,
+					     "Interrupt") < 0) {
+			esdm_irq_cache_write_unlock();
+			return -ENOMEM;
+		}
+		irq_buf_alloced = true;
+	}
+
+	esdm_es_buf_reset(&irq_buf);
+	atomic_set(&irq_buf.idx, -1);
+	for (i = 1; i < irq_buf.num_blocks; i++)
+		irq_buf.states[i] = esdm_es_buf_empty;
+	copy_len = min_size(seed_len, sizeof(irq_buf.blocks[0].e));
+	memcpy(irq_buf.blocks[0].e, seed, copy_len);
+	irq_buf.blocks[0].e_bits = min_uint32(requested_bits, e_bits);
+	irq_buf.states[0] = esdm_es_buf_filled;
+	esdm_irq_cache_write_unlock();
+	return 0;
+#else
+	(void)seed;
+	(void)seed_len;
+	(void)requested_bits;
+	(void)e_bits;
+	return -EOPNOTSUPP;
+#endif
+}
+
+bool esdm_irq_cache_try_get_for_test(struct entropy_es *eb_es,
+				     uint32_t requested_bits)
+{
+#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+	bool ret;
+
+	mutex_reader_lock(&irq_buf_mutex);
+	ret = esdm_es_buf_try_get(&irq_buf, eb_es, requested_bits);
+	mutex_reader_unlock(&irq_buf_mutex);
+	return ret;
+#else
+	(void)eb_es;
+	(void)requested_bits;
+	return false;
+#endif
+}
 #endif
 
 static void esdm_irq_es_state(char *buf, size_t buflen)
