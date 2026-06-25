@@ -54,6 +54,48 @@
  */
 static uint32_t esdm_drng_reseed_max_time = 600;
 
+/* Sleep time to back off PR reseed retries under pool-lock contention. */
+static const struct timespec pr_retry_ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+
+static uint64_t esdm_timespec_diff_ns(const struct timespec *start,
+				      const struct timespec *end)
+{
+	int64_t sec = end->tv_sec - start->tv_sec;
+	int64_t nsec = end->tv_nsec - start->tv_nsec;
+
+	if (nsec < 0) {
+		sec--;
+		nsec += 1000000000LL;
+	}
+	if (sec < 0)
+		return 0;
+
+	return (uint64_t)sec * 1000000000ULL + (uint64_t)nsec;
+}
+
+static int esdm_sleep_retry_backoff(const struct timespec *ts)
+{
+	struct timespec start, now, rem = *ts;
+	uint64_t timeout_ns;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &start) == -1)
+		return -errno;
+
+	timeout_ns = (uint64_t)ts->tv_sec * 1000000000ULL +
+		     (uint64_t)ts->tv_nsec;
+
+	while (nanosleep(&rem, &rem) == -1) {
+		if (errno != EINTR)
+			return -errno;
+		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1)
+			return -errno;
+		if (esdm_timespec_diff_ns(&start, &now) >= timeout_ns)
+			break;
+	}
+
+	return 0;
+}
+
 /*
  * Is ESDM for general-purpose use (i.e. is at least the esdm_drng_init
  * fully allocated)?
@@ -704,7 +746,7 @@ static bool esdm_drng_must_reseed(struct esdm_drng *drng, bool dec_requests)
  * * >=0 returning the returned number of bytes
  */
 static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
-			     size_t outbuflen)
+			     size_t outbuflen, bool nonblock)
 {
 	/* produce max. 128 Byte in pr mode without yielding */
 	const size_t pr_yield_iterations =
@@ -803,9 +845,17 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 			if (!drng->fully_seeded) {
 				uint32_t collected_ent_bits;
 
-				/* If we cannot get the pool lock, try again. */
+				/* If we cannot get the pool lock, back off and try again. */
 				if (!esdm_pool_trylock()) {
+					int sleep_ret;
+
 					mutex_w_unlock(&drng->lock);
+					if (nonblock)
+						return processed ? processed : -EAGAIN;
+					sleep_ret = esdm_sleep_retry_backoff(
+						&pr_retry_ts);
+					if (sleep_ret)
+						return processed ? processed : sleep_ret;
 					continue;
 				}
 
@@ -858,7 +908,8 @@ out:
 	return processed;
 }
 
-static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr)
+static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr,
+				  bool nonblock)
 {
 	struct esdm_drng **esdm_drng = esdm_drng_get_instances();
 	struct esdm_drng *drng = &esdm_drng_init;
@@ -909,7 +960,7 @@ static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr)
 			"Using DRNG instance on node 0 to service generate request\n");
 	}
 
-	CKINT(esdm_drng_get(drng, outbuf, outbuflen));
+	CKINT(esdm_drng_get(drng, outbuf, outbuflen, nonblock));
 
 out:
 	esdm_drng_put_instances();
@@ -1113,7 +1164,7 @@ ssize_t esdm_get_random_bytes_pr(uint8_t *buf, size_t nbytes)
 	if (mutex_w_trylock(&esdm_pr_lock) != 0)
 		return -EAGAIN;
 
-	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true);
+	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true, false);
 	mutex_w_unlock(&esdm_pr_lock);
 	return ret;
 }
@@ -1135,7 +1186,7 @@ ssize_t esdm_get_random_bytes_pr_noblock(uint8_t *buf, size_t nbytes)
 	if (mutex_w_trylock(&esdm_pr_lock) != 0) {
 		return -EAGAIN;
 	}
-	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true);
+	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true, true);
 	mutex_w_unlock(&esdm_pr_lock);
 
 	return ret;
@@ -1148,18 +1199,18 @@ ssize_t esdm_get_random_bytes_full_noblock(uint8_t *buf, size_t nbytes)
 
 	if (ret)
 		return ret;
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, true);
 }
 
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes_full(uint8_t *buf, size_t nbytes)
 {
 	esdm_drng_sleep_while_nonoperational(0);
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, false);
 }
 
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes(uint8_t *buf, size_t nbytes)
 {
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, false);
 }
