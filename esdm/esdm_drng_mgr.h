@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <time.h>
 
+#include "atomic_64.h"
 #include "bool.h"
 #include "config.h"
 #include "esdm.h"
@@ -52,7 +53,7 @@ struct esdm_drng {
 	 * requests without overestimating by a large margin (alway maximum request size)
 	 * and therefore reseeding way too often.
 	 */
-	atomic_t request_bits_since_fully_seeded;
+	atomic_64_t request_bits_since_fully_seeded;
 
 	struct timespec last_seeded; /* Last time it was seeded */
 	bool fully_seeded; /* Is DRNG fully seeded? */
@@ -68,7 +69,7 @@ struct esdm_drng {
 	.drng = d, .drng_cb = d_cb, .hash_cb = h_cb,                           \
 	.requests = ATOMIC_INIT(ESDM_DRNG_RESEED_THRESH),                      \
 	.requests_since_fully_seeded = ATOMIC_INIT(0),                         \
-	.request_bits_since_fully_seeded = ATOMIC_INIT(0),                     \
+	.request_bits_since_fully_seeded = ATOMIC_64_INIT(0),                  \
 	.last_seeded = { 0 }, .fully_seeded = false, .force_reseed = true,     \
 	.initiated = false, .hash_lock = MUTEX_UNLOCKED
 

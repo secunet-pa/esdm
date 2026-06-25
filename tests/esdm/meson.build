@@ -47,6 +47,14 @@ if get_option('esdm-server').enabled()
 		dependencies: dependencies_server,
 	)
 
+	esdm_drng_mgr_max_wo_reseed_bits_wrap_test = executable(
+		'esdm_drng_mgr_max_wo_reseed_bits_wrap_test',
+		[ 'esdm_drng_mgr_max_wo_reseed_bits_wrap_test.c' ],
+		include_directories: include_dirs_server,
+		link_with: esdm_static_lib,
+		dependencies: dependencies_server,
+	)
+
 	esdm_drng_seed_entropy_test = executable(
 		'esdm_drng_seed_entropy_test',
 		[ 'esdm_drng_seed_entropy_test.c' ],
@@ -79,6 +87,9 @@ if get_option('esdm-server').enabled()
 		is_parallel: false)
 	test('ESDM DRNG manager max w/o reseed bits - 2 DRNG', esdm_drng_mgr_max_wo_reseed_bits_test,
 		args : [ '2' ],
+		is_parallel: false)
+	test('ESDM DRNG manager max w/o reseed bits wrap', esdm_drng_mgr_max_wo_reseed_bits_wrap_test,
+		timeout: 300,
 		is_parallel: false)
 
 	test('ESDM seed entropy - all ES, no FIPS', esdm_drng_seed_entropy_test,
