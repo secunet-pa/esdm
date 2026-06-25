@@ -104,10 +104,12 @@ static DEFINE_MUTEX_W_UNLOCKED(threads_cleanup);
 /* Waiting helper for the thread_schedule function */
 static pthread_cond_t thread_schedule_cv;
 static pthread_mutex_t thread_schedule_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t thread_schedule_generation;
 
 /* Waiting helper for the thread_wait function */
 static pthread_cond_t thread_wait_cv;
 static pthread_mutex_t thread_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t thread_wait_generation;
 
 static inline unsigned int thread_get_special_slot(unsigned int thread_group)
 {
@@ -123,12 +125,49 @@ static inline bool thread_is_special(struct thread_ctx *tctx)
 	return (tctx->thread_num >= THREADING_MAX_THREADS) ? true : false;
 }
 
-static inline void thread_block(pthread_cond_t *cv, pthread_mutex_t *lock)
+static inline uint64_t thread_get_generation(pthread_mutex_t *lock,
+					      uint64_t *generation)
 {
-	/* Wait */
+	uint64_t last_seen;
+
 	pthread_mutex_lock(lock);
-	pthread_cond_wait(cv, lock);
+	last_seen = *generation;
 	pthread_mutex_unlock(lock);
+
+	return last_seen;
+}
+
+static inline void thread_wait_for_generation(pthread_cond_t *cv,
+					      pthread_mutex_t *lock,
+					      uint64_t *generation,
+					      uint64_t last_seen)
+{
+	pthread_mutex_lock(lock);
+	while (last_seen == *generation)
+		pthread_cond_wait(cv, lock);
+	pthread_mutex_unlock(lock);
+}
+
+static inline void thread_notify_waiters(pthread_cond_t *cv,
+					 pthread_mutex_t *lock,
+					 uint64_t *generation)
+{
+	pthread_mutex_lock(lock);
+	(*generation)++;
+	pthread_cond_broadcast(cv);
+	pthread_mutex_unlock(lock);
+}
+
+static inline void thread_notify_schedule_waiters(void)
+{
+	thread_notify_waiters(&thread_schedule_cv, &thread_schedule_lock,
+			      &thread_schedule_generation);
+}
+
+static inline void thread_notify_wait_waiters(void)
+{
+	thread_notify_waiters(&thread_wait_cv, &thread_wait_lock,
+			      &thread_wait_generation);
 }
 
 static inline bool thread_dirty(unsigned int slot)
@@ -141,8 +180,6 @@ static inline void thread_cleanup(struct thread_ctx *tctx)
 {
 	tctx->data = NULL;
 	tctx->start_routine = NULL;
-	pthread_cond_broadcast(&thread_schedule_cv);
-	pthread_cond_broadcast(&thread_wait_cv);
 
 	/* Return values of special threads is irrelevant */
 	if (thread_is_special(tctx))
@@ -158,6 +195,8 @@ static inline void thread_cleanup_full(struct thread_ctx *tctx)
 	tctx->scheduled = false;
 	tctx->ret_ancestor = 0;
 	mutex_w_destroy(&tctx->inuse);
+	thread_notify_schedule_waiters();
+	thread_notify_wait_waiters();
 }
 
 int thread_init(uint32_t groups)
@@ -256,7 +295,8 @@ static void *thread_worker(void *arg)
 			esdm_logger(LOGGER_VERBOSE, LOGGER_C_THREADING,
 				    "Thread %u completed\n", tctx->thread_num);
 			mutex_w_unlock(&tctx->inuse);
-			pthread_cond_broadcast(&thread_wait_cv);
+			thread_notify_schedule_waiters();
+			thread_notify_wait_waiters();
 		} else {
 			/* Idle */
 			/* inuse.lock is locked */
@@ -410,7 +450,7 @@ static int thread_schedule(int (*start_routine)(void *), void *tdata,
 			threads[j].scheduled = true;
 			pthread_cond_broadcast(&threads[j].worker_cv);
 			mutex_w_unlock(&threads[j].inuse);
-			pthread_cond_broadcast(&thread_wait_cv);
+			thread_notify_wait_waiters();
 
 			return 0;
 		}
@@ -430,10 +470,16 @@ int thread_wait(bool ignore_shutdown)
 	bool wait = true;
 
 	while (wait) {
+		uint64_t last_seen =
+			thread_get_generation(&thread_wait_lock,
+					      &thread_wait_generation);
+
 		wait = false;
 
 		/* Only wait for our children */
 		for (i = 0; i < THREADING_MAX_THREADS; i++) {
+			bool notify_schedule = false;
+
 			if (!ignore_shutdown &&
 			    atomic_bool_read(&threads[i].shutdown))
 				return -ESHUTDOWN;
@@ -461,14 +507,22 @@ int thread_wait(bool ignore_shutdown)
 			} else {
 				/* Collect return code of our threads */
 				ret |= threads[i].ret_ancestor;
-				threads[i].scheduled = false;
+				if (threads[i].scheduled) {
+					threads[i].scheduled = false;
+					notify_schedule = true;
+				}
 			}
 
 			mutex_w_unlock(&threads[i].inuse);
+			if (notify_schedule)
+				thread_notify_schedule_waiters();
 		}
 
 		if (wait)
-			thread_block(&thread_wait_cv, &thread_wait_lock);
+			thread_wait_for_generation(&thread_wait_cv,
+						   &thread_wait_lock,
+						   &thread_wait_generation,
+						   last_seen);
 	}
 
 	return ret;
@@ -534,7 +588,8 @@ int thread_wait_all(bool system_threads)
 		atomic_bool_set_true(&threads[i].shutdown);
 		pthread_cond_broadcast(&threads[i].worker_cv);
 	}
-	pthread_cond_broadcast(&thread_wait_cv);
+	thread_notify_schedule_waiters();
+	thread_notify_wait_waiters();
 
 	/* Wait for all worker threads. */
 	for (i = 0; i < upper; i++) {
@@ -576,7 +631,8 @@ static void thread_cancel(bool system_threads)
 		threads[i].start_routine = NULL;
 		pthread_cond_broadcast(&threads[i].worker_cv);
 	}
-	pthread_cond_broadcast(&thread_wait_cv);
+	thread_notify_schedule_waiters();
+	thread_notify_wait_waiters();
 
 	/* Kill all worker threads. */
 	for (i = 0; i < upper; i++) {
@@ -604,11 +660,17 @@ int thread_start(int (*start_routine)(void *), void *tdata,
 	int ret;
 
 	while (1) {
+		uint64_t last_seen =
+			thread_get_generation(&thread_schedule_lock,
+					      &thread_schedule_generation);
+
 		ret = thread_schedule(start_routine, tdata, thread_group,
 				      ret_ancestor);
 		if (ret == -EAGAIN)
-			thread_block(&thread_schedule_cv,
-				     &thread_schedule_lock);
+			thread_wait_for_generation(&thread_schedule_cv,
+						   &thread_schedule_lock,
+						   &thread_schedule_generation,
+						   last_seen);
 		else
 			return ret;
 	}
@@ -619,6 +681,7 @@ int thread_start(int (*start_routine)(void *), void *tdata,
 void thread_stop_spawning(void)
 {
 	atomic_bool_set_true(&threads_in_cancel);
+	thread_notify_schedule_waiters();
 }
 
 void thread_fork_join(void *(*start_routine)(void *), void *args,
