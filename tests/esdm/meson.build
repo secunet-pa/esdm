@@ -63,6 +63,16 @@ if get_option('esdm-server').enabled()
 		dependencies: dependencies_server,
 	)
 
+	esdm_rpc_get_seed_response_len_test = executable(
+		'esdm_rpc_get_seed_response_len_test',
+		[ 'esdm_rpc_get_seed_response_len_test.c',
+		  files('../../service-rpc/server/esdm_rpc_get_seed_s.c',
+			'../../service-rpc/service/unpriv_access.pb-c.c') ],
+		include_directories: include_dirs_server,
+		link_with: esdm_static_lib,
+		dependencies: dependencies_server,
+	)
+
 	test('ESDM API call esdm_status', esdm_status_test)
 	test('ESDM API call esdm_version', esdm_version_test)
 	test('ESDM API call esdm_get_random_bytes_full', esdm_get_random_bytes_full_test)
@@ -128,6 +138,9 @@ if get_option('esdm-server').enabled()
 		is_parallel: false)
 	test('ESDM get seed - all ES, FIPS', esdm_get_seed_test,
 		args : [ '1' ],
+		timeout: 300,
+		is_parallel: false)
+	test('ESDM RPC get seed response length', esdm_rpc_get_seed_response_len_test,
 		timeout: 300,
 		is_parallel: false)
 endif
