@@ -69,6 +69,8 @@ struct esdm_test_shm_status {
 
 static struct esdm_test_shm_status *esdm_test_shm_status = NULL;
 static int esdm_test_shmid = -1;
+static atomic_t esdm_test_full_generate_unseed = ATOMIC_INIT(0);
+static atomic_t esdm_test_full_generate_unseed_violation = ATOMIC_INIT(0);
 
 #define ESDM_TEST_SHM_NAME "/"
 #define ESDM_TEST_SHM_STATUS 99887766
@@ -209,4 +211,38 @@ size_t esdm_test_shm_status_get_rpc_server_written(void)
 	if (esdm_test_shm_status)
 		return esdm_test_shm_status->rpc_data_server_written;
 	return 0;
+}
+
+void esdm_test_full_generate_unseed_set(int enable)
+{
+	atomic_set(&esdm_test_full_generate_unseed, enable);
+}
+
+int esdm_test_full_generate_unseed_once(void)
+{
+	int old, new;
+
+	do {
+		old = atomic_read(&esdm_test_full_generate_unseed);
+		if (old <= 0)
+			return 0;
+		new = old - 1;
+	} while (atomic_cmpxchg(&esdm_test_full_generate_unseed, old, new) != old);
+
+	return new == 0;
+}
+
+void esdm_test_full_generate_unseed_violation_reset(void)
+{
+	atomic_set(&esdm_test_full_generate_unseed_violation, 0);
+}
+
+void esdm_test_full_generate_unseed_violation_inc(void)
+{
+	atomic_inc(&esdm_test_full_generate_unseed_violation);
+}
+
+int esdm_test_full_generate_unseed_violation_get(void)
+{
+	return atomic_read(&esdm_test_full_generate_unseed_violation);
 }

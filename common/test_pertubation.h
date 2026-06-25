@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "config.h"
+#include "visibility.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,6 +49,12 @@ void esdm_test_shm_status_add_rpc_client_written(size_t written);
 size_t esdm_test_shm_status_get_rpc_client_written(void);
 void esdm_test_shm_status_add_rpc_server_written(size_t written);
 size_t esdm_test_shm_status_get_rpc_server_written(void);
+
+DSO_LOCAL void esdm_test_full_generate_unseed_set(int enable);
+DSO_LOCAL int esdm_test_full_generate_unseed_once(void);
+DSO_LOCAL void esdm_test_full_generate_unseed_violation_reset(void);
+DSO_LOCAL void esdm_test_full_generate_unseed_violation_inc(void);
+DSO_LOCAL int esdm_test_full_generate_unseed_violation_get(void);
 
 #else /* ESDM_TESTMODE */
 
@@ -90,6 +97,25 @@ static inline void esdm_test_shm_status_add_rpc_server_written(size_t written)
 	(void)written;
 }
 static inline size_t esdm_test_shm_status_get_rpc_server_written(void)
+{
+	return 0;
+}
+
+static inline void esdm_test_full_generate_unseed_set(int enable)
+{
+	(void)enable;
+}
+static inline int esdm_test_full_generate_unseed_once(void)
+{
+	return 0;
+}
+static inline void esdm_test_full_generate_unseed_violation_reset(void)
+{
+}
+static inline void esdm_test_full_generate_unseed_violation_inc(void)
+{
+}
+static inline int esdm_test_full_generate_unseed_violation_get(void)
 {
 	return 0;
 }

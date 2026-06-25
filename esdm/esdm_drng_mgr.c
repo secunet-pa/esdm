@@ -42,8 +42,10 @@
 #include "esdm_node.h"
 #include "esdm_openssl.h"
 #include "helper.h"
+#include "memset_secure.h"
 #include "queue.h"
 #include "ret_checkers.h"
+#include "test_pertubation.h"
 #include "visibility.h"
 
 /*
@@ -621,6 +623,35 @@ void esdm_drng_seed_work(void)
  * * true request or bit limit reached
  * * false no disable condition triggered
  */
+static int esdm_drng_sleep_while_nonoperational(unsigned int nonblock);
+
+static bool esdm_drng_fully_seeded(struct esdm_drng *drng)
+{
+	bool seeded;
+
+	mutex_w_lock(&drng->lock);
+	seeded = drng->fully_seeded;
+	mutex_w_unlock(&drng->lock);
+
+	return seeded;
+}
+
+static int esdm_drng_wait_full_output_ready(struct esdm_drng *drng)
+{
+	int ret = 0;
+
+	while (!atomic_read(&esdm_drng_mgr_terminate) &&
+	       !esdm_drng_fully_seeded(drng) &&
+	       !esdm_drng_fully_seeded(esdm_drng_init_instance())) {
+		thread_timedwait_no_event(&esdm_init_wait, &poll_ts);
+		if (ret && ret != -ETIMEDOUT)
+			return ret;
+		ret = 0;
+	}
+
+	return atomic_read(&esdm_drng_mgr_terminate) ? -EINTR : 0;
+}
+
 static bool esdm_drng_check_disable_threshold(struct esdm_drng *drng)
 {
 	bool request_limit_reached =
@@ -704,7 +735,8 @@ static bool esdm_drng_must_reseed(struct esdm_drng *drng, bool dec_requests)
  * * >=0 returning the returned number of bytes
  */
 static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
-			     size_t outbuflen)
+			     size_t outbuflen,
+			     bool require_fully_seeded)
 {
 	/* produce max. 128 Byte in pr mode without yielding */
 	const size_t pr_yield_iterations =
@@ -713,6 +745,7 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 	assert(pr_yield_iterations > 1);
 	ssize_t processed = 0;
 	size_t iterations = 0;
+	size_t requested = 0;
 	bool pr = (drng == &esdm_drng_pr) ? true : false;
 
 	if (!outbuf || !outbuflen)
@@ -721,6 +754,7 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 	if (!esdm_get_available() || !esdm_state_operational())
 		return -EOPNOTSUPP;
 
+	requested = outbuflen;
 	outbuflen = min_size(outbuflen, SSIZE_MAX);
 
 	/*
@@ -787,6 +821,21 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 
 		mutex_w_lock(&drng->lock);
 
+#ifdef ESDM_TESTMODE
+		if (!pr && require_fully_seeded &&
+		    esdm_test_full_generate_unseed_once())
+			drng->fully_seeded = false;
+#endif
+
+		if (!pr && require_fully_seeded && !drng->fully_seeded) {
+			size_t clear_len = min_size(requested,
+						    (size_t)SSIZE_MAX);
+
+			mutex_w_unlock(&drng->lock);
+			memset_secure(outbuf, 0, clear_len);
+			return -EAGAIN;
+		}
+
 		/*
 		 * Handle prediction resistance requests.
 		 *
@@ -829,6 +878,11 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 			todo = min_uint32(todo, esdm_security_strength() >> 3);
 		}
 
+#ifdef ESDM_TESTMODE
+		if (!pr && require_fully_seeded && !drng->fully_seeded)
+			esdm_test_full_generate_unseed_violation_inc();
+#endif
+
 		/* Now, generate random bits from the properly seeded DRNG. */
 		ret = drng->drng_cb->drng_generate(drng->drng,
 						   outbuf + processed, todo);
@@ -858,60 +912,73 @@ out:
 	return processed;
 }
 
-static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr)
+static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr,
+					 bool require_fully_seeded,
+					 bool nonblock)
 {
 	struct esdm_drng **esdm_drng = esdm_drng_get_instances();
-	struct esdm_drng *drng = &esdm_drng_init;
-	uint32_t num_nodes = esdm_config_online_nodes();
-	uint32_t node = esdm_config_curr_node();
-	uint32_t offset = arc4random();
-	bool found_drng = false;
 	ssize_t ret;
-	uint32_t i;
-	uint32_t j;
 
-	if (pr) {
-		esdm_logger(
-			LOGGER_DEBUG, LOGGER_C_DRNG,
-			"Using prediction resistance DRNG instance to service generate request\n");
-		drng = &esdm_drng_pr;
-		found_drng = true;
-	}
+	for (;;) {
+		struct esdm_drng *drng = &esdm_drng_init;
+		uint32_t num_nodes = esdm_config_online_nodes();
+		uint32_t node = esdm_config_curr_node();
+		uint32_t offset = arc4random();
+		bool found_drng = false;
+		uint32_t i;
+		uint32_t j;
 
-	if (!found_drng && esdm_drng) {
-		for (i = 0; i < num_nodes; ++i) {
-			/* every node starts probing at different offsets */
-			j = ((uint32_t)i + node + offset) % num_nodes;
-			/* always try node 0 (init drng) last, as it can disable the operational state */
-			if (j == 0)
-				continue;
-			if (esdm_drng[j] &&
-			    mutex_w_trylock(&esdm_drng[j]->lock) == 0) {
-				bool seeded = esdm_drng[j]->fully_seeded;
+		if (pr) {
+			esdm_logger(
+				LOGGER_DEBUG, LOGGER_C_DRNG,
+				"Using prediction resistance DRNG instance to service generate request\n");
+			drng = &esdm_drng_pr;
+			found_drng = true;
+		}
 
-				mutex_w_unlock(&esdm_drng[j]->lock);
-				if (!seeded)
+		if (!found_drng && esdm_drng) {
+			for (i = 0; i < num_nodes; ++i) {
+				/* every node starts probing at different offsets */
+				j = ((uint32_t)i + node + offset) % num_nodes;
+				/* always try node 0 (init drng) last, as it can disable the operational state */
+				if (j == 0)
 					continue;
-				found_drng = true;
-				drng = esdm_drng[j];
-				esdm_logger(
-					LOGGER_DEBUG, LOGGER_C_DRNG,
-					"Using DRNG instance on node %u to service generate request\n",
-					j);
-				break;
+				if (esdm_drng[j] &&
+				    mutex_w_trylock(&esdm_drng[j]->lock) == 0) {
+					bool seeded = esdm_drng[j]->fully_seeded;
+
+					mutex_w_unlock(&esdm_drng[j]->lock);
+					if (!seeded)
+						continue;
+					found_drng = true;
+					drng = esdm_drng[j];
+					esdm_logger(
+						LOGGER_DEBUG, LOGGER_C_DRNG,
+						"Using DRNG instance on node %u to service generate request\n",
+						j);
+					break;
+				}
 			}
 		}
+
+		if (!found_drng) {
+			esdm_logger(
+				LOGGER_DEBUG, LOGGER_C_DRNG,
+				"Using DRNG instance on node 0 to service generate request\n");
+		}
+
+		ret = esdm_drng_get(drng, outbuf, outbuflen,
+					  require_fully_seeded);
+		if (ret != -EAGAIN || !require_fully_seeded)
+			break;
+		if (nonblock)
+			break;
+
+		ret = esdm_drng_wait_full_output_ready(drng);
+		if (ret)
+			break;
 	}
 
-	if (!found_drng) {
-		esdm_logger(
-			LOGGER_DEBUG, LOGGER_C_DRNG,
-			"Using DRNG instance on node 0 to service generate request\n");
-	}
-
-	CKINT(esdm_drng_get(drng, outbuf, outbuflen));
-
-out:
 	esdm_drng_put_instances();
 	return ret;
 }
@@ -1097,11 +1164,19 @@ out:
 	return ret ? ret : (ssize_t)buflen;
 }
 
+static bool esdm_drng_request_too_large(size_t nbytes)
+{
+	return (nbytes > (size_t)UINT32_MAX || nbytes > (size_t)SSIZE_MAX);
+}
+
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes_pr(uint8_t *buf, size_t nbytes)
 {
 	static DEFINE_MUTEX_W_UNLOCKED(esdm_pr_lock);
 	ssize_t ret;
+
+	if (esdm_drng_request_too_large(nbytes))
+		return -EINVAL;
 
 	esdm_drng_sleep_while_nonoperational(0);
 
@@ -1113,7 +1188,8 @@ ssize_t esdm_get_random_bytes_pr(uint8_t *buf, size_t nbytes)
 	if (mutex_w_trylock(&esdm_pr_lock) != 0)
 		return -EAGAIN;
 
-	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true);
+	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true, false,
+				      false);
 	mutex_w_unlock(&esdm_pr_lock);
 	return ret;
 }
@@ -1122,7 +1198,12 @@ DSO_PUBLIC
 ssize_t esdm_get_random_bytes_pr_noblock(uint8_t *buf, size_t nbytes)
 {
 	static DEFINE_MUTEX_W_UNLOCKED(esdm_pr_lock);
-	ssize_t ret = esdm_drng_sleep_while_nonoperational(1);
+	ssize_t ret;
+
+	if (esdm_drng_request_too_large(nbytes))
+		return -EINVAL;
+
+	ret = esdm_drng_sleep_while_nonoperational(1);
 
 	if (ret)
 		return ret;
@@ -1135,7 +1216,8 @@ ssize_t esdm_get_random_bytes_pr_noblock(uint8_t *buf, size_t nbytes)
 	if (mutex_w_trylock(&esdm_pr_lock) != 0) {
 		return -EAGAIN;
 	}
-	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true);
+	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true, false,
+				      false);
 	mutex_w_unlock(&esdm_pr_lock);
 
 	return ret;
@@ -1144,22 +1226,35 @@ ssize_t esdm_get_random_bytes_pr_noblock(uint8_t *buf, size_t nbytes)
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes_full_noblock(uint8_t *buf, size_t nbytes)
 {
-	int ret = esdm_drng_sleep_while_nonoperational(1);
+	int ret;
 
+	if (esdm_drng_request_too_large(nbytes))
+		return -EINVAL;
+
+	ret = esdm_drng_sleep_while_nonoperational(1);
 	if (ret)
 		return ret;
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, true,
+				       true);
 }
 
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes_full(uint8_t *buf, size_t nbytes)
 {
+	if (esdm_drng_request_too_large(nbytes))
+		return -EINVAL;
+
 	esdm_drng_sleep_while_nonoperational(0);
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, true,
+				       false);
 }
 
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes(uint8_t *buf, size_t nbytes)
 {
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	if (esdm_drng_request_too_large(nbytes))
+		return -EINVAL;
+
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, false,
+				       false);
 }
