@@ -165,7 +165,6 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 	int ret = 0, checked_any = 0;
 	size_t size = 0;
 	uint8_t *memblock = NULL;
-	int create_checkfile = 0;
 
 	/*
 	 * A file can have up to 4096 characters, so a complete line has at most
@@ -176,58 +175,17 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 
 	file = strcmp(checkfile, "-") ? fopen(checkfile, "r") : stdin;
 	if (!file) {
+		ret = -errno;
 		fprintf(stderr,
 			FIPS_INTEGRITY_LOGGER_PREFIX
-			"Cannot open file %s, creating it\n",
-			checkfile);
-		create_checkfile = 1;
-
-		file = fopen(checkfile, "w");
-		if (!file) {
-			ret = -errno;
-			fprintf(stderr,
-				FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot create file %s\n",
-				checkfile);
-			goto out;
-		}
+			"Cannot open file %s: %s\n",
+			checkfile, strerror(errno));
+		goto out;
 	}
 
 	ret = mmap_file(targetfile, &memblock, &size);
 	if (ret)
 		goto out;
-
-	if (create_checkfile) {
-		char *hexhash = NULL;
-		size_t hexhashlen = 0;
-		uint8_t calculated[LC_SHA_MAX_SIZE_DIGEST];
-		size_t written;
-
-		lc_hmac_init(hmac_ctx, (uint8_t *)fipscheck_hmackey,
-			     sizeof(fipscheck_hmackey) - 1);
-		lc_hmac_update(hmac_ctx, memblock, size);
-		lc_hmac_final(hmac_ctx, calculated);
-
-		ret = bin2hex_alloc(calculated, lc_hmac_macsize(hmac_ctx),
-				    &hexhash, &hexhashlen);
-		lc_hmac_zero(hmac_ctx);
-		if (ret)
-			goto out;
-
-		written = fwrite(hexhash, 1, hexhashlen, file);
-		free(hexhash);
-		fwrite("\n", 1, 1, file);
-
-		if (written != hexhashlen) {
-			fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
-				"Failed to write hash to HMAC control file\n");
-			ret = -EFAULT;
-			goto out;
-		}
-
-		ret = 0;
-		goto out;
-	}
 
 	while (fgets(buf, sizeof(buf), file)) {
 		char *hexhash = NULL; // parsed hex value of hash
