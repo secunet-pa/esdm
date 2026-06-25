@@ -22,11 +22,13 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include "esdm_es_aux.h"
 #include "esdm_rpc_client_helper.h"
 #include "esdm_rpc_client_internal.h"
 #include "esdm_rpc_service.h"
 #include "math_helper.h"
 #include "esdm_logger.h"
+#include "memset_secure.h"
 #include "ptr_err.h"
 #include "ret_checkers.h"
 #include "visibility.h"
@@ -35,23 +37,65 @@ struct esdm_get_seed_buf {
 	ssize_t ret;
 	uint8_t *buf;
 	size_t buflen;
+	unsigned int flags;
 };
+
+static bool esdm_rpcc_get_seed_response_valid(const GetSeedResponse *response,
+					       unsigned int flags)
+{
+	uint32_t ret_len, required_entropy;
+	uint64_t declared_len, entropy_rate;
+
+	if (response->ret <= 0 || response->randval.data == NULL)
+		return false;
+
+	ret_len = (uint32_t)response->ret;
+	if ((size_t)ret_len != response->randval.len)
+		return false;
+	if (ret_len < (2 * sizeof(uint64_t)))
+		return false;
+
+	memcpy(&declared_len, response->randval.data, sizeof(declared_len));
+	memcpy(&entropy_rate, response->randval.data + sizeof(declared_len),
+	       sizeof(entropy_rate));
+	if (declared_len != ret_len)
+		return false;
+
+	required_entropy = esdm_get_seed_entropy_osr(
+		!(flags & ESDM_GET_SEED_FULLY_SEEDED), false);
+	return (entropy_rate >= required_entropy);
+}
 
 static void esdm_rpcc_get_seed_cb(const GetSeedResponse *response,
 				  void *closure_data)
 {
 	struct esdm_get_seed_buf *buffer =
 		(struct esdm_get_seed_buf *)closure_data;
+	size_t buflen = buffer->buflen;
+	uint32_t ret_len = 0;
 
 	esdm_rpcc_error_check(response, buffer);
 
 	buffer->ret = response->ret;
-	buffer->buflen = min_size(response->randval.len, buffer->buflen);
+	if (response->ret > 0) {
+		ret_len = (uint32_t)response->ret;
+		if ((size_t)ret_len > buflen ||
+		    !esdm_rpcc_get_seed_response_valid(response, buffer->flags)) {
+			if (buffer->buf != NULL)
+				memset_secure(buffer->buf, 0, buflen);
+			buffer->buflen = 0;
+			buffer->ret = -EPROTO;
+			return;
+		}
+	}
+
+	buffer->buflen = min_size(response->randval.len, buflen);
 
 	/* only copy if data present and output buffer valid */
 	if (response->ret > 0 && response->randval.data != NULL &&
 	    buffer->buf != NULL) {
 		memcpy(buffer->buf, response->randval.data, buffer->buflen);
+		buffer->ret = (ssize_t)buffer->buflen;
 	}
 
 	/* Zeroization of response is handled in esdm_rpc_client_read_handler */
@@ -72,11 +116,13 @@ ssize_t esdm_rpcc_get_seed_int(uint8_t *buf, size_t buflen, unsigned int flags,
 	buffer.ret = -ETIMEDOUT;
 	buffer.buf = buf;
 	buffer.buflen = buflen;
+	buffer.flags = flags;
 
 	msg.len = buflen;
 	msg.flags = flags;
 
 	for (;;) {
+		buffer.buflen = buflen;
 		unpriv_access__rpc_get_seed(&rpc_conn->service, &msg,
 					    esdm_rpcc_get_seed_cb, &buffer);
 
