@@ -75,7 +75,10 @@ static void fips_post(void)
 {
 	int ret;
 
-	if (!esdm_config_fips_enabled())
+	ret = esdm_config_fips_status();
+	if (ret < 0)
+		exit(-ret);
+	if (!ret)
 		return;
 
 	ret = fips_post_hmac_sha256();
@@ -87,50 +90,41 @@ static void fips_post(void)
 		exit(-ret);
 }
 
-bool fips_enabled(void)
+int fips_enabled_status(void)
 {
 	static char fipsflag[1] = { 'A' };
 	size_t n = 0;
 
 	if (fipsflag[0] == 'A') {
-#ifdef HAVE_SECURE_GETENV
-		if (secure_getenv("ESDM_SERVER_FORCE_FIPS")) {
-#else
-		/*
-		 * Without secure_getenv, only trust the environment
-		 * if not running with elevated privileges.
-		 */
-		if (getuid() == geteuid() && getgid() == getegid() &&
-		    getenv("ESDM_SERVER_FORCE_FIPS")) {
-#endif
-			fipsflag[0] = '1';
-		} else {
-			FILE *fipsfile = NULL;
+		FILE *fipsfile = NULL;
 
-			fipsfile = fopen("/proc/sys/crypto/fips_enabled", "r");
-			if (!fipsfile) {
-				if (errno == ENOENT) {
-					/* FIPS support not enabled in kernel */
-					fipsflag[0] = '0';
-					return 0;
-				} else {
-					esdm_logger(
-						LOGGER_ERR, LOGGER_C_ANY,
-						"FIPS: Cannot open fips_enabled file: %s\n",
-						strerror(errno));
-					return false;
-				}
+		fipsfile = fopen("/proc/sys/crypto/fips_enabled", "r");
+		if (!fipsfile) {
+			if (errno == ENOENT) {
+				/* FIPS support not enabled in kernel */
+				fipsflag[0] = '0';
+				return 0;
 			}
 
-			n = fread((void *)fipsflag, 1, 1, fipsfile);
-			fclose(fipsfile);
-			if (n != 1) {
-				esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
-					    "FIPS: Cannot read FIPS flag\n");
-				return false;
-			}
+			esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+				    "FIPS: Cannot determine FIPS status: %s\n",
+				    strerror(errno));
+			return -EIO;
+		}
+
+		n = fread((void *)fipsflag, 1, 1, fipsfile);
+		fclose(fipsfile);
+		if (n != 1) {
+			esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+				    "FIPS: Cannot determine FIPS status\n");
+			return -EIO;
 		}
 	}
 
-	return (fipsflag[0] == '1');
+	return (fipsflag[0] == '1') ? 1 : 0;
+}
+
+bool fips_enabled(void)
+{
+	return (fips_enabled_status() > 0);
 }

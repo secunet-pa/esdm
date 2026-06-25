@@ -25,9 +25,18 @@
 
 /* Definitions for cryptographic backends */
 
+enum esdm_drng_type {
+	ESDM_DRNG_TYPE_UNSPECIFIED = 0,
+	ESDM_DRNG_TYPE_SP800_90A,
+	ESDM_DRNG_TYPE_CHACHA20,
+	ESDM_DRNG_TYPE_XDRBG,
+};
+
 /*
  * struct esdm_drng_cb - cryptographic callback functions defining a DRNG
  * @drng_name		Name of DRNG
+ * @drng_fips_approved:	Return 1 when the backend is operating in an
+ *			approved FIPS configuration
  * @drng_selftest	Perform selftest
  * @drng_alloc:		Allocate DRNG -- the provided integer should be used for
  *			sanity checks.
@@ -40,7 +49,9 @@
  *			length
  */
 struct esdm_drng_cb {
+	enum esdm_drng_type drng_type;
 	const char *(*drng_name)(void);
+	int (*drng_fips_approved)(void);
 	int (*drng_selftest)(void);
 	int (*drng_alloc)(void **drng, uint32_t sec_strength);
 	void (*drng_dealloc)(void *drng);

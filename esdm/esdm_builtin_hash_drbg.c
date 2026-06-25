@@ -21,6 +21,7 @@
 
 #include <errno.h>
 
+#include "esdm_config.h"
 #include "esdm_crypto.h"
 #include "esdm_hash_drbg_sha512.h"
 #include "esdm_builtin_hash_drbg.h"
@@ -69,6 +70,15 @@ static void esdm_hash_drbg_dealloc(void *drng)
 static const char *esdm_hash_drbg_name(void)
 {
 	return "builtin SP800-90A Hash DRBG";
+}
+
+static int esdm_hash_drbg_fips_approved(void)
+{
+#ifdef ESDM_FIPS140
+	return (esdm_config_fips_status() > 0) ? 1 : 0;
+#else
+	return 0;
+#endif
 }
 
 static int esdm_hash_drbg_selftest(void)
@@ -153,7 +163,9 @@ out:
 }
 
 const struct esdm_drng_cb esdm_builtin_hash_drbg_cb = {
+	.drng_type = ESDM_DRNG_TYPE_SP800_90A,
 	.drng_name = esdm_hash_drbg_name,
+	.drng_fips_approved = esdm_hash_drbg_fips_approved,
 	.drng_selftest = esdm_hash_drbg_selftest,
 	.drng_alloc = esdm_hash_drbg_alloc,
 	.drng_dealloc = esdm_hash_drbg_dealloc,

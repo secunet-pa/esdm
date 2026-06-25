@@ -102,6 +102,15 @@ const struct esdm_drng_cb *esdm_default_drng_cb =
 #error "Unknown default DRNG selected"
 #endif
 
+bool esdm_drng_fips_compatible(const struct esdm_drng_cb *drng_cb)
+{
+	if (!drng_cb || drng_cb->drng_type != ESDM_DRNG_TYPE_SP800_90A ||
+	    !drng_cb->drng_fips_approved)
+		return false;
+
+	return (drng_cb->drng_fips_approved() == 1);
+}
+
 /* DRNG for non-atomic use cases */
 static struct esdm_drng esdm_drng_init = { ESDM_DRNG_STATE_INIT(
 	esdm_drng_init, NULL, NULL, ESDM_DEFAULT_HASH_CB) };
@@ -244,6 +253,17 @@ out:
 int esdm_drng_mgr_initialize(void)
 {
 	int ret;
+	int fips_status = esdm_config_fips_status();
+
+	if (fips_status < 0)
+		return fips_status;
+	if (fips_status > 0 &&
+	    !esdm_drng_fips_compatible(esdm_default_drng_cb)) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_DRNG,
+			    "FIPS mode requires an approved DRNG backend, but %s is selected\n",
+			    esdm_default_drng_cb->drng_name());
+		return -EINVAL;
+	}
 
 	/*
 	 * If the esdm_avail is not 0, either the DRNG is initialized, or the

@@ -69,11 +69,8 @@ Nice=-20
 ## FIPS 140 Compliance
 
 To ensure FIPS 140 compliance, enable the compile time option `fips140`.
-In addition, the FIPS 140 mode must be enabled by either:
-
-* Setting the environment variable `ESDM_SERVER_FORCE_FIPS`, or
-
-* Booting the Linux kernel with the kernel command line option `fips=1`
+In addition, the FIPS 140 mode must be enabled by booting the Linux kernel
+with the kernel command line option `fips=1`
 
 This requires the `fipscheck` HMAC file to be in place.
 

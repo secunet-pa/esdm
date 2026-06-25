@@ -82,6 +82,7 @@ int esdm_drng_mgr_reinitialize(void);
 int esdm_drng_mgr_initialize(void);
 void esdm_drng_mgr_finalize(void);
 bool esdm_get_available(void);
+bool esdm_drng_fips_compatible(const struct esdm_drng_cb *drng_cb);
 void esdm_drng_reset(struct esdm_drng *drng);
 void esdm_drng_inject(struct esdm_drng *drng, const uint8_t *inbuf,
 		      size_t inbuflen, bool fully_seeded,
