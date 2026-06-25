@@ -18,6 +18,7 @@
  */
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -295,6 +296,85 @@ static int es_sched_reset(void)
 #endif /* ESDM_TESTMODE */
 }
 
+#if defined(ESDM_TESTMODE) && (ESDM_SCHED_ENTROPY_BLOCKS != 0)
+struct es_sched_init_thread_data {
+	int ret;
+};
+
+static void *es_sched_concurrent_init_thread(void *arg)
+{
+	struct es_sched_init_thread_data *data =
+		(struct es_sched_init_thread_data *)arg;
+
+	data->ret = esdm_es[esdm_int_es_sched]->init();
+	return NULL;
+}
+
+static int es_sched_concurrent_init_race(void)
+{
+	struct es_sched_init_thread_data thread_data[2] = { 0 };
+	pthread_t threads[ARRAY_SIZE(thread_data)];
+	size_t i;
+	uint32_t alloc_count;
+	int ret;
+
+	esdm_test_sched_buf_alloc_count_reset();
+	esdm_test_sched_buf_alloc_pause_us_set(100000);
+	esdm_es[esdm_int_es_sched]->fini();
+
+	for (i = 0; i < ARRAY_SIZE(threads); i++) {
+		ret = pthread_create(&threads[i], NULL,
+				     es_sched_concurrent_init_thread,
+				     &thread_data[i]);
+		if (ret) {
+			esdm_test_sched_buf_alloc_pause_us_set(0);
+			printf("ES Scheduler - fail: pthread_create failed: %d\n",
+			       ret);
+			return 1;
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(threads); i++) {
+		ret = pthread_join(threads[i], NULL);
+		if (ret) {
+			esdm_test_sched_buf_alloc_pause_us_set(0);
+			printf("ES Scheduler - fail: pthread_join failed: %d\n",
+			       ret);
+			return 1;
+		}
+		if (thread_data[i].ret) {
+			esdm_test_sched_buf_alloc_pause_us_set(0);
+			printf("ES Scheduler - fail: concurrent init failed: %d\n",
+			       thread_data[i].ret);
+			return 1;
+		}
+	}
+
+	esdm_test_sched_buf_alloc_pause_us_set(0);
+
+	if (!esdm_sched_enabled()) {
+		printf("ES Scheduler - fail: concurrent init left scheduler disabled\n");
+		return 1;
+	}
+
+	alloc_count = esdm_test_sched_buf_alloc_count_get();
+	if (alloc_count != 1) {
+		printf("ES Scheduler - fail: concurrent init allocated scheduler buffer %u times\n",
+		       alloc_count);
+		return 1;
+	}
+
+	printf("ES Scheduler - pass: concurrent init allocated scheduler buffer once\n");
+	return 0;
+}
+#else
+static int es_sched_concurrent_init_race(void)
+{
+	printf("ES Scheduler - info: concurrent init race test skipped\n");
+	return 0;
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 	int ret;
@@ -320,6 +400,7 @@ int main(int argc, char *argv[])
 	ret += es_sched_poolsize();
 	ret += es_sched_getdata();
 	ret += es_sched_reset();
+	ret += es_sched_concurrent_init_race();
 	ret += es_sched_fini();
 
 	return ret;
