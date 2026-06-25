@@ -36,17 +36,32 @@
 #include "esdm_rpc_service.h"
 #include "helper.h"
 #include "esdm_logger.h"
+#include "mutex.h"
 #include "privileges.h"
 #include "ret_checkers.h"
 #include "selinux.h"
 
 #define ESDM_PROC_UUID_LEN 38
 #define ESDM_PROC_BUF_LEN ESDM_SHM_STATUS_INFO_SIZE
+#define ESDM_PROC_U32_LEN 11
+#define ESDM_PROC_MAX_OPEN_DATA 256
+#define ESDM_PROC_MAX_OPEN_DATA_PER_UID 64
+#define ESDM_PROC_MAX_OPEN_UIDS 64
+#define ESDM_PROC_WRITE_FH UINT64_C(1)
+
+struct esdm_proc_data {
+	uid_t uid;
+	size_t bufsize;
+	size_t vallen;
+	char *valdata;
+};
+
 struct esdm_proc_file {
 	const char *filename;
 	size_t filename_len;
 	mode_t perm;
-	int (*fill_data)(struct esdm_proc_file *file);
+	size_t stat_size;
+	int (*fill_data)(struct esdm_proc_data *data);
 	int (*write_data)(struct esdm_proc_file *file, const char *buf,
 			  size_t buflen);
 	size_t vallen;
@@ -56,7 +71,84 @@ struct esdm_proc_file {
 /******************************************************************************
  * Helper
  ******************************************************************************/
+struct esdm_proc_uid_open_data {
+	uid_t uid;
+	unsigned int opens;
+};
+
 static const char *esdm_proc_unprivileged_user = "nobody";
+static DEFINE_MUTEX_UNLOCKED(esdm_proc_open_data_lock);
+static unsigned int esdm_proc_open_data_total;
+static struct esdm_proc_uid_open_data
+	esdm_proc_open_data_uid[ESDM_PROC_MAX_OPEN_UIDS];
+
+static int esdm_proc_reserve_open_data(uid_t uid)
+{
+	unsigned int i, free_slot = ARRAY_SIZE(esdm_proc_open_data_uid);
+	int ret = 0;
+
+	mutex_lock(&esdm_proc_open_data_lock);
+	if (esdm_proc_open_data_total >= ESDM_PROC_MAX_OPEN_DATA) {
+		ret = -EMFILE;
+		goto out;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(esdm_proc_open_data_uid); i++) {
+		if (!esdm_proc_open_data_uid[i].opens) {
+			if (free_slot == ARRAY_SIZE(esdm_proc_open_data_uid))
+				free_slot = i;
+			continue;
+		}
+
+		if (esdm_proc_open_data_uid[i].uid != uid)
+			continue;
+
+		if (esdm_proc_open_data_uid[i].opens >=
+		    ESDM_PROC_MAX_OPEN_DATA_PER_UID) {
+			ret = -EMFILE;
+			goto out;
+		}
+
+		esdm_proc_open_data_uid[i].opens++;
+		esdm_proc_open_data_total++;
+		goto out;
+	}
+
+	if (free_slot == ARRAY_SIZE(esdm_proc_open_data_uid)) {
+		ret = -EMFILE;
+		goto out;
+	}
+
+	esdm_proc_open_data_uid[free_slot].uid = uid;
+	esdm_proc_open_data_uid[free_slot].opens = 1;
+	esdm_proc_open_data_total++;
+
+out:
+	mutex_unlock(&esdm_proc_open_data_lock);
+	return ret;
+}
+
+static void esdm_proc_release_open_data(uid_t uid)
+{
+	unsigned int i;
+
+	mutex_lock(&esdm_proc_open_data_lock);
+	if (esdm_proc_open_data_total)
+		esdm_proc_open_data_total--;
+
+	for (i = 0; i < ARRAY_SIZE(esdm_proc_open_data_uid); i++) {
+		if (!esdm_proc_open_data_uid[i].opens ||
+		    esdm_proc_open_data_uid[i].uid != uid)
+			continue;
+
+		esdm_proc_open_data_uid[i].opens--;
+		if (!esdm_proc_open_data_uid[i].opens)
+			esdm_proc_open_data_uid[i].uid = 0;
+		break;
+	}
+	mutex_unlock(&esdm_proc_open_data_lock);
+}
+
 static void esdm_proc_drop_privileges(void)
 {
 	static bool dropped = false;
@@ -93,10 +185,11 @@ static void esdm_proc_raise_privilege(void)
 		raise_privilege_transient(0, 0);
 }
 
-static void esdm_proc_empty_file(struct esdm_proc_file *file)
+static void esdm_proc_empty_data(struct esdm_proc_data *data)
 {
-	file->valdata[0] = '\0';
-	file->vallen = 0;
+	if (data->valdata && data->bufsize)
+		data->valdata[0] = '\0';
+	data->vallen = 0;
 }
 
 /******************************************************************************
@@ -121,14 +214,17 @@ static void esdm_proc_uuid_bin2hex(uint8_t uuid[16], char uuid_str[37])
 	uuid_str[36] = '\0';
 }
 
-static int esdm_proc_uuid(struct esdm_proc_file *file)
+static int esdm_proc_uuid(struct esdm_proc_data *data)
 {
 	uint8_t uuid[16];
 	ssize_t ret;
 
+	if (data->bufsize < ESDM_PROC_UUID_LEN)
+		return -EFAULT;
+
 	esdm_invoke(esdm_rpcc_get_random_bytes_full(uuid, sizeof(uuid)));
 	if (ret < 0) {
-		esdm_proc_empty_file(file);
+		esdm_proc_empty_data(data);
 		return 0;
 	}
 	if (ret != sizeof(uuid))
@@ -138,16 +234,16 @@ static int esdm_proc_uuid(struct esdm_proc_file *file)
 	uuid[6] = (uint8_t)((uuid[6] & 0x0F) | 0x40);
 	uuid[8] = (uint8_t)((uuid[8] & 0x3F) | 0x80);
 
-	esdm_proc_uuid_bin2hex(uuid, file->valdata);
-	file->valdata[ESDM_PROC_UUID_LEN - 2] = '\n';
-	file->valdata[ESDM_PROC_UUID_LEN - 1] = '\0';
-	file->vallen = ESDM_PROC_UUID_LEN - 1;
-	esdm_logger(LOGGER_DEBUG, LOGGER_C_CUSE, "uuid: %s\n", file->valdata);
+	esdm_proc_uuid_bin2hex(uuid, data->valdata);
+	data->valdata[ESDM_PROC_UUID_LEN - 2] = '\n';
+	data->valdata[ESDM_PROC_UUID_LEN - 1] = '\0';
+	data->vallen = ESDM_PROC_UUID_LEN - 1;
+	esdm_logger(LOGGER_DEBUG, LOGGER_C_CUSE, "uuid: %s\n", data->valdata);
 
 	return 0;
 }
 
-static int esdm_proc_data(struct esdm_proc_file *file,
+static int esdm_proc_data(struct esdm_proc_data *data,
 			  int (*content)(unsigned int *entcnt))
 {
 	unsigned int val = 0;
@@ -155,28 +251,28 @@ static int esdm_proc_data(struct esdm_proc_file *file,
 
 	esdm_invoke(content(&val));
 	if (ret) {
-		esdm_proc_empty_file(file);
+		esdm_proc_empty_data(data);
 	} else {
-		snprintf(file->valdata, ESDM_PROC_BUF_LEN, "%u\n", val);
-		file->vallen = strlen(file->valdata);
+		snprintf(data->valdata, data->bufsize, "%u\n", val);
+		data->vallen = strlen(data->valdata);
 	}
 
 	return 0;
 }
 
-static int esdm_proc_poolsize(struct esdm_proc_file *file)
+static int esdm_proc_poolsize(struct esdm_proc_data *data)
 {
-	return esdm_proc_data(file, esdm_rpcc_get_poolsize);
+	return esdm_proc_data(data, esdm_rpcc_get_poolsize);
 }
 
-static int esdm_proc_get_ent(struct esdm_proc_file *file)
+static int esdm_proc_get_ent(struct esdm_proc_data *data)
 {
-	return esdm_proc_data(file, esdm_rpcc_rnd_get_ent_cnt);
+	return esdm_proc_data(data, esdm_rpcc_rnd_get_ent_cnt);
 }
 
-static int esdm_proc_get_write_wakeup_thresh(struct esdm_proc_file *file)
+static int esdm_proc_get_write_wakeup_thresh(struct esdm_proc_data *data)
 {
-	return esdm_proc_data(file, esdm_rpcc_get_write_wakeup_thresh);
+	return esdm_proc_data(data, esdm_rpcc_get_write_wakeup_thresh);
 }
 
 static int esdm_proc_set_write_wakeup_thresh(struct esdm_proc_file *file,
@@ -206,9 +302,9 @@ static int esdm_proc_set_write_wakeup_thresh(struct esdm_proc_file *file,
 	return ret;
 }
 
-static int esdm_proc_get_min_reseed_secs(struct esdm_proc_file *file)
+static int esdm_proc_get_min_reseed_secs(struct esdm_proc_data *data)
 {
-	return esdm_proc_data(file, esdm_rpcc_get_min_reseed_secs);
+	return esdm_proc_data(data, esdm_rpcc_get_min_reseed_secs);
 }
 
 static int esdm_proc_set_min_reseed_secs(struct esdm_proc_file *file,
@@ -238,17 +334,44 @@ static int esdm_proc_set_min_reseed_secs(struct esdm_proc_file *file,
 	return ret;
 }
 
-static int esdm_proc_get_status(struct esdm_proc_file *file)
+static int esdm_proc_get_status(struct esdm_proc_data *data)
 {
 	int ret = 0;
 
-	esdm_invoke(esdm_rpcc_status(file->valdata, ESDM_PROC_BUF_LEN));
+	esdm_invoke(esdm_rpcc_status(data->valdata, data->bufsize));
 	if (ret)
-		esdm_proc_empty_file(file);
+		esdm_proc_empty_data(data);
 	else
-		file->vallen = strlen(file->valdata);
+		data->vallen = strlen(data->valdata);
 
 	return 0;
+}
+
+static int esdm_proc_snapshot_file(struct esdm_proc_file *file,
+				   struct esdm_proc_data *data)
+{
+	int ret = 0;
+
+	CKNULL(file, -ENOENT);
+	CKNULL(data, -EINVAL);
+	CKNULL(data->valdata, -EINVAL);
+	if (!data->bufsize)
+		return -EINVAL;
+
+	esdm_proc_empty_data(data);
+	if (file->fill_data) {
+		CKINT(file->fill_data(data));
+	} else {
+		if (file->vallen >= data->bufsize)
+			return -EFAULT;
+		if (file->vallen)
+			memcpy(data->valdata, file->valdata, file->vallen);
+		data->valdata[file->vallen] = '\0';
+		data->vallen = file->vallen;
+	}
+
+out:
+	return ret;
 }
 
 static struct esdm_proc_file esdm_proc_files[] = {
@@ -257,6 +380,7 @@ static struct esdm_proc_file esdm_proc_files[] = {
 		.filename = "boot_id",
 		.filename_len = 7,
 		.perm = 0444,
+		.stat_size = ESDM_PROC_UUID_LEN - 1,
 		.fill_data = NULL,
 		.write_data = NULL,
 		.vallen = 0,
@@ -266,6 +390,7 @@ static struct esdm_proc_file esdm_proc_files[] = {
 		.filename = "uuid",
 		.filename_len = 4,
 		.perm = 0444,
+		.stat_size = ESDM_PROC_UUID_LEN - 1,
 		.fill_data = esdm_proc_uuid,
 		.write_data = NULL,
 		.vallen = 0,
@@ -275,6 +400,7 @@ static struct esdm_proc_file esdm_proc_files[] = {
 		.filename = "entropy_avail",
 		.filename_len = 13,
 		.perm = 0444,
+		.stat_size = ESDM_PROC_U32_LEN,
 		.fill_data = esdm_proc_get_ent,
 		.write_data = NULL,
 		.vallen = 0,
@@ -284,6 +410,7 @@ static struct esdm_proc_file esdm_proc_files[] = {
 		.filename = "poolsize",
 		.filename_len = 8,
 		.perm = 0444,
+		.stat_size = ESDM_PROC_U32_LEN,
 		.fill_data = esdm_proc_poolsize,
 		.write_data = NULL,
 		.vallen = 0,
@@ -293,6 +420,7 @@ static struct esdm_proc_file esdm_proc_files[] = {
 		.filename = "write_wakeup_threshold",
 		.filename_len = 22,
 		.perm = 0644,
+		.stat_size = ESDM_PROC_U32_LEN,
 		.fill_data = esdm_proc_get_write_wakeup_thresh,
 		.write_data = esdm_proc_set_write_wakeup_thresh,
 		.vallen = 0,
@@ -302,6 +430,7 @@ static struct esdm_proc_file esdm_proc_files[] = {
 		.filename = "urandom_min_reseed_secs",
 		.filename_len = 23,
 		.perm = 0644,
+		.stat_size = ESDM_PROC_U32_LEN,
 		.fill_data = esdm_proc_get_min_reseed_secs,
 		.write_data = esdm_proc_set_min_reseed_secs,
 		.vallen = 0,
@@ -311,6 +440,7 @@ static struct esdm_proc_file esdm_proc_files[] = {
 		.filename = "esdm_type",
 		.filename_len = 9,
 		.perm = 0444,
+		.stat_size = ESDM_PROC_BUF_LEN - 1,
 		.fill_data = esdm_proc_get_status,
 		.write_data = NULL,
 		.vallen = 0,
@@ -332,8 +462,12 @@ static int esdm_proc_pre_init(void)
 {
 	struct esdm_proc_file *file = &esdm_proc_files[0];
 	char buf[ESDM_RPC_MAX_DATA];
+	char boot_id[ESDM_PROC_UUID_LEN] = { 0 };
+	struct esdm_proc_data data = { .bufsize = sizeof(boot_id),
+				      .valdata = boot_id };
 	size_t data_read = 0;
 	ssize_t rc;
+	int ret = 0;
 	int fd;
 
 	fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
@@ -342,7 +476,9 @@ static int esdm_proc_pre_init(void)
 			LOGGER_ERR, LOGGER_C_CUSE,
 			"Cannot read boot_id (%s) - generating a new boot_id\n",
 			strerror(errno));
-		esdm_proc_uuid(file);
+		CKINT(esdm_proc_uuid(&data));
+		memcpy(file->valdata, data.valdata, data.vallen + 1);
+		file->vallen = data.vallen;
 	} else {
 		do {
 			rc = read(fd, file->valdata + data_read,
@@ -355,6 +491,7 @@ static int esdm_proc_pre_init(void)
 		file->valdata[ESDM_PROC_UUID_LEN - 1] = '\0';
 		file->vallen = ESDM_PROC_UUID_LEN - 1;
 	}
+	file->stat_size = file->vallen;
 
 	esdm_logger(LOGGER_DEBUG, LOGGER_C_CUSE, "boot_id: %s\n",
 		    file->valdata);
@@ -370,7 +507,8 @@ static int esdm_proc_pre_init(void)
 			buf);
 	}
 
-	return 0;
+out:
+	return ret;
 }
 
 static void *esdm_proc_init(struct fuse_conn_info *conn,
@@ -384,48 +522,64 @@ static void *esdm_proc_init(struct fuse_conn_info *conn,
 	return NULL;
 }
 
+static struct esdm_proc_file *esdm_proc_find_file(const char *path)
+{
+	size_t pathlen;
+	unsigned int i;
+
+	if (!path)
+		return NULL;
+
+	pathlen = strlen(path);
+	if (pathlen <= 1)
+		return NULL;
+	pathlen--;
+
+	for (i = 0; i < ARRAY_SIZE(esdm_proc_files); i++) {
+		struct esdm_proc_file *file = &esdm_proc_files[i];
+
+		/* pathlen is one longer than file name due to / */
+		if (pathlen == file->filename_len &&
+		    !strncmp(path + 1, file->filename, file->filename_len))
+			return file;
+	}
+
+	return NULL;
+}
+
+static struct esdm_proc_data *esdm_proc_get_open_data(struct fuse_file_info *fi)
+{
+	if (!fi || !fi->fh || fi->fh == ESDM_PROC_WRITE_FH)
+		return NULL;
+
+	return (struct esdm_proc_data *)(uintptr_t)fi->fh;
+}
+
 static int esdm_proc_getattr(const char *path, struct stat *stbuf,
 			     struct fuse_file_info *fi)
 {
-	size_t pathlen;
+	struct esdm_proc_file *file;
 	int ret = 0;
 	(void)fi;
 
 	CKNULL(path, -ENOENT);
-	pathlen = strlen(path);
+	CKNULL(stbuf, -EINVAL);
 
 	memset(stbuf, 0, sizeof(struct stat));
-	if (pathlen == 1 && !strncmp(path, "/", 1)) {
+	if (!strncmp(path, "/", 2)) {
 		stbuf->st_mode = S_IFDIR | 0555;
 		stbuf->st_nlink = 2;
 		goto out;
-	} else if (pathlen > 1) {
-		unsigned int i;
-
-		pathlen--;
-
-		for (i = 0; i < ARRAY_SIZE(esdm_proc_files); i++) {
-			struct esdm_proc_file *file = &esdm_proc_files[i];
-
-			esdm_logger(LOGGER_DEBUG, LOGGER_C_CUSE,
-				    "Getattr for file %s\n", file->filename);
-			/* pathlen is one longer than file name due to / */
-			if (pathlen == file->filename_len &&
-			    !strncmp(path + 1, file->filename,
-				     file->filename_len)) {
-				if (file->fill_data) {
-					CKINT(file->fill_data(file));
-				}
-
-				stbuf->st_mode = S_IFREG | file->perm;
-				stbuf->st_nlink = 1;
-				stbuf->st_size = (off_t)file->vallen;
-				goto out;
-			}
-		}
 	}
 
-	ret = -ENOENT;
+	file = esdm_proc_find_file(path);
+	CKNULL(file, -ENOENT);
+
+	esdm_logger(LOGGER_DEBUG, LOGGER_C_CUSE, "Getattr for file %s\n",
+		    file->filename);
+	stbuf->st_mode = S_IFREG | file->perm;
+	stbuf->st_nlink = 1;
+	stbuf->st_size = (off_t)file->stat_size;
 
 out:
 	return ret;
@@ -460,80 +614,90 @@ out:
 
 static int esdm_proc_open(const char *path, struct fuse_file_info *fi)
 {
-	size_t pathlen;
-	unsigned int i;
+	struct esdm_proc_file *file;
+	struct esdm_proc_data *data = NULL;
+	uid_t uid;
 	int ret = 0;
 
-	CKNULL(path, -ENOENT);
-	pathlen = strlen(path);
-	if (pathlen <= 1)
-		return -ENOENT;
-	pathlen--;
+	CKNULL(fi, -EINVAL);
+	file = esdm_proc_find_file(path);
+	CKNULL(file, -ENOENT);
 
-	for (i = 0; i < ARRAY_SIZE(esdm_proc_files); i++) {
-		struct esdm_proc_file *file = &esdm_proc_files[i];
+	fi->fh = 0;
+	uid = fuse_get_context()->uid;
 
-		/* pathlen is one longer than file name due to / */
-		if (pathlen == file->filename_len &&
-		    !strncmp(path + 1, file->filename, file->filename_len)) {
-			/* Read-access is always granted */
-			if ((fi->flags & O_ACCMODE) == O_RDONLY)
-				goto out;
+	/* Read-access is always granted */
+	if ((fi->flags & O_ACCMODE) == O_RDONLY)
+		goto snapshot;
 
-			/*
-			 * Write access is only granted for root and then only
-			 * for the files that are marked with 0644.
-			 */
-			if ((((fi->flags & O_ACCMODE) == O_WRONLY) ||
-			     ((fi->flags & O_ACCMODE) == O_RDWR)) &&
-			    (file->perm & S_IWUSR) &&
-			    (fuse_get_context()->uid == 0))
-				goto out;
+	/*
+	 * Write access is only granted for root and then only
+	 * for the files that are marked with 0644.
+	 */
+	if ((((fi->flags & O_ACCMODE) == O_WRONLY) ||
+	     ((fi->flags & O_ACCMODE) == O_RDWR)) &&
+	    (file->perm & S_IWUSR) && (uid == 0))
+		goto snapshot;
 
-			/* All other access requests are denied. */
-			return -EACCES;
-		}
+	/* All other access requests are denied. */
+	return -EACCES;
+
+snapshot:
+	if ((fi->flags & O_ACCMODE) == O_WRONLY) {
+		fi->fh = ESDM_PROC_WRITE_FH;
+		goto out;
 	}
 
-	ret = -ENOENT;
+	CKINT(esdm_proc_reserve_open_data(uid));
+	data = calloc(1, sizeof(*data));
+	if (!data) {
+		esdm_proc_release_open_data(uid);
+		return -ENOMEM;
+	}
+	data->uid = uid;
+	data->bufsize = file->stat_size + 1;
+	data->valdata = calloc(1, data->bufsize);
+	if (!data->valdata) {
+		ret = -ENOMEM;
+		esdm_proc_release_open_data(uid);
+		goto out;
+	}
+	ret = esdm_proc_snapshot_file(file, data);
+	if (ret < 0) {
+		esdm_proc_release_open_data(uid);
+		goto out;
+	}
+	fi->fh = (uint64_t)(uintptr_t)data;
+	data = NULL;
 
 out:
+	if (data) {
+		free(data->valdata);
+		free(data);
+	}
 	return ret;
 }
 
 static int esdm_proc_read(const char *path, char *buf, size_t size,
 			  off_t offset, struct fuse_file_info *fi)
 {
-	size_t pathlen;
-	unsigned int i;
+	struct esdm_proc_data *data;
 	int ret = 0;
 
-	(void)fi;
-
-	CKNULL(path, -ENOENT);
-	pathlen = strlen(path);
-	if (pathlen <= 1)
-		return -ENOENT;
-	pathlen--;
+	CKNULL(esdm_proc_find_file(path), -ENOENT);
+	CKNULL(fi, -EBADF);
+	CKNULL(buf, -EINVAL);
 	if (offset < 0)
 		return -EINVAL;
 
-	for (i = 0; i < ARRAY_SIZE(esdm_proc_files); i++) {
-		struct esdm_proc_file *file = &esdm_proc_files[i];
+	data = esdm_proc_get_open_data(fi);
+	CKNULL(data, -EBADF);
 
-		/* pathlen is one longer than file name due to / */
-		if (pathlen == file->filename_len &&
-		    !strncmp(path + 1, file->filename, file->filename_len)) {
-			if ((size_t)offset < file->vallen) {
-				if ((size_t)offset + size > file->vallen) {
-					size = file->vallen - (size_t)offset;
-				}
-				memcpy(buf, file->valdata + offset, size);
-				return (int)size;
-			} else {
-				return 0;
-			}
-		}
+	if ((size_t)offset < data->vallen) {
+		if ((size_t)offset + size > data->vallen)
+			size = data->vallen - (size_t)offset;
+		memcpy(buf, data->valdata + offset, size);
+		ret = (int)size;
 	}
 
 out:
@@ -543,36 +707,53 @@ out:
 static int esdm_proc_write(const char *path, const char *buf, size_t size,
 			   off_t offset, struct fuse_file_info *fi)
 {
-	size_t pathlen;
-	unsigned int i;
+	struct esdm_proc_file *file;
+	struct esdm_proc_data *data;
 	int ret = 0;
 
-	(void)fi;
-
-	CKNULL(path, -ENOENT);
-	pathlen = strlen(path);
-	if (pathlen <= 1)
-		return -ENOENT;
-	pathlen--;
+	file = esdm_proc_find_file(path);
+	CKNULL(file, -ENOENT);
+	CKNULL(fi, -EBADF);
+	CKNULL(buf, -EINVAL);
+	if (((fi->flags & O_ACCMODE) != O_WRONLY) &&
+	    ((fi->flags & O_ACCMODE) != O_RDWR))
+		return -EACCES;
+	if (!fi->fh)
+		return -EBADF;
+	if (!(file->perm & S_IWUSR) || fuse_get_context()->uid != 0)
+		return -EACCES;
 	if (offset < 0)
 		return -EINVAL;
 	if ((size_t)offset > size)
 		return -EINVAL;
+	if (!file->write_data)
+		return -EOPNOTSUPP;
 
-	for (i = 0; i < ARRAY_SIZE(esdm_proc_files); i++) {
-		struct esdm_proc_file *file = &esdm_proc_files[i];
+	CKINT(file->write_data(file, buf + offset, size - (size_t)offset));
+	data = esdm_proc_get_open_data(fi);
+	if (data)
+		(void)esdm_proc_snapshot_file(file, data);
+	ret = (int)size;
 
-		/* pathlen is one longer than file name due to / */
-		if (pathlen == file->filename_len &&
-		    !strncmp(path + 1, file->filename, file->filename_len)) {
-			if (!file->write_data)
-				return -EOPNOTSUPP;
+out:
+	return ret;
+}
 
-			CKINT(file->write_data(file, buf + offset,
-					       size - (size_t)offset));
-			return (int)size;
-		}
+static int esdm_proc_release(const char *path, struct fuse_file_info *fi)
+{
+	struct esdm_proc_data *data;
+	int ret = 0;
+
+	(void)path;
+	CKNULL(fi, -EINVAL);
+
+	data = esdm_proc_get_open_data(fi);
+	if (data) {
+		free(data->valdata);
+		esdm_proc_release_open_data(data->uid);
+		free(data);
 	}
+	fi->fh = 0;
 
 out:
 	return ret;
@@ -585,6 +766,7 @@ static const struct fuse_operations esdm_proc_oper = {
 	.open = esdm_proc_open,
 	.read = esdm_proc_read,
 	.write = esdm_proc_write,
+	.release = esdm_proc_release,
 };
 
 static struct esdm_proc_options {
