@@ -56,6 +56,9 @@ DSO_PUBLIC
 void esdm_status(char *buf, size_t buflen)
 {
 	struct esdm_drng *drng = esdm_drng_init_instance();
+	const char *drng_name = "(uninitialized)";
+	bool drng_fips_approved = false;
+	const char *fips_mode = "disabled";
 	size_t len;
 	uint32_t i;
 
@@ -69,15 +72,30 @@ void esdm_status(char *buf, size_t buflen)
 		 VERSION);
 	len = esdm_used_buf_len(buf, buflen);
 
+	if (esdm_config_fips_status() < 0)
+		fips_mode = "unknown";
+	else if (esdm_config_fips_enabled())
+		fips_mode = "enabled";
+
+	if (drng && drng->drng_cb) {
+		drng_fips_approved = esdm_drng_fips_compatible(drng->drng_cb);
+		if (drng->drng_cb->drng_name)
+			drng_name = drng->drng_cb->drng_name();
+	}
+
 	snprintf(buf + len, buflen - len,
 		 "DRNG name: %s\n"
+		 "DRNG FIPS approval: %s\n"
+		 "FIPS mode: %s\n"
 		 "ESDM security strength in bits: %d\n"
 		 "Number of DRNG instances: %u\n"
-		 "Standards compliance: %s%s%s%s\n"
+		 "Standards compliance: %s%s%s\n"
 		 "ESDM fully seeded: %s\n"
 		 "ESDM entropy level: %u\n",
-		 drng->drng_cb->drng_name(), esdm_security_strength(),
-		 esdm_nodes, esdm_config_fips_enabled() ? "FIPS 140 " : "",
+		 drng_name,
+		 drng_fips_approved ? "approved" : "not approved",
+		 fips_mode,
+		 esdm_security_strength(), esdm_nodes,
 		 esdm_sp80090c_compliant() ? "SP800-90C " : "",
 		 esdm_ntg1_compliant() ? "NTG.1(2011) " : "",
 		 (esdm_ntg1_2024_compliant() || esdm_jent_ntg1()) ?

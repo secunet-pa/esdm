@@ -28,9 +28,15 @@ extern "C" {
 #endif
 
 #ifdef ESDM_FIPS140
+int fips_enabled_status(void);
 bool fips_enabled(void);
 int fips_post_integrity(const char *pathname);
 #else /* ESDM_FIPS140 */
+static inline int fips_enabled_status(void)
+{
+	return 0;
+}
+
 static inline bool fips_enabled(void)
 {
 	return false;

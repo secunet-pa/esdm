@@ -48,10 +48,15 @@ int main(int argc, char *argv[])
 	esdm_status(buf, sizeof(buf));
 
 	if (!strstr(buf, "DRNG name") ||
+	    !strstr(buf, "DRNG FIPS approval") ||
+	    !strstr(buf, "FIPS mode") ||
 	    !strstr(buf, "ESDM security strength") ||
 	    !strstr(buf, "Number of DRNG instances") ||
 	    !strstr(buf, "Standards compliance") ||
-	    !strstr(buf, "ESDM fully seeded")) {
+	    !strstr(buf, "ESDM fully seeded") ||
+	    (!strstr(buf, "DRNG FIPS approval: approved") &&
+	     !strstr(buf, "DRNG FIPS approval: not approved")) ||
+	    strstr(buf, "FIPS 140")) {
 		printf("Unexpected status: %s\n", buf);
 		ret = 1;
 		goto out;

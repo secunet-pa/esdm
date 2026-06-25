@@ -31,6 +31,7 @@
 
 #include "config.h"
 #include "bool.h"
+#include "esdm_config.h"
 #include "esdm_crypto.h"
 #include "esdm_openssl.h"
 #include "esdm_logger.h"
@@ -337,6 +338,7 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 	struct esdm_openssl_drng_state *state =
 		calloc(1, sizeof(struct esdm_openssl_drng_state));
 	EVP_RAND *rand = NULL;
+	const char *propq = esdm_config_fips_enabled() ? "fips=yes" : NULL;
 	/* use derivation function */
 	int df = 1;
 	/* disable count-based auto reseed */
@@ -369,7 +371,7 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 	}
 
 #ifdef ESDM_OPENSSL_DRNG_CTR
-	rand = EVP_RAND_fetch(NULL, "CTR-DRBG", NULL);
+	rand = EVP_RAND_fetch(NULL, "CTR-DRBG", propq);
 	CKNULL(rand, -ENOMEM);
 	state->drbg = EVP_RAND_CTX_new(rand, state->seed_source);
 	CKNULL(state->drbg, -ENOMEM);
@@ -386,7 +388,7 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 
 #ifdef ESDM_OPENSSL_DRNG_HASH
 	(void)df;
-	rand = EVP_RAND_fetch(NULL, "HASH-DRBG", NULL);
+	rand = EVP_RAND_fetch(NULL, "HASH-DRBG", propq);
 	CKNULL(rand, -ENOMEM);
 	state->drbg = EVP_RAND_CTX_new(rand, state->seed_source);
 	CKNULL(state->drbg, -ENOMEM);
@@ -402,7 +404,7 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 
 #ifdef ESDM_OPENSSL_DRNG_HMAC
 	(void)df;
-	rand = EVP_RAND_fetch(NULL, "HMAC-DRBG", NULL);
+	rand = EVP_RAND_fetch(NULL, "HMAC-DRBG", propq);
 	CKNULL(rand, -ENOMEM);
 	state->drbg = EVP_RAND_CTX_new(rand, state->seed_source);
 	CKNULL(state->drbg, -ENOMEM);
@@ -479,6 +481,38 @@ static const char *esdm_openssl_drbg_name(void)
 	!defined(ESDM_OPENSSL_DRNG_HMAC)
 #error "Specify at least on OpenSSL DRBG type!"
 #endif
+}
+
+static int esdm_openssl_drbg_fips_approved(void)
+{
+	EVP_RAND *rand = NULL;
+	const OSSL_PROVIDER *provider = NULL;
+	int ret = 0;
+
+	if (EVP_default_properties_is_fips_enabled(NULL) != 1)
+		return 0;
+	if (!OSSL_PROVIDER_available(NULL, "fips"))
+		return 0;
+
+#ifdef ESDM_OPENSSL_DRNG_CTR
+	rand = EVP_RAND_fetch(NULL, "CTR-DRBG", "fips=yes");
+#endif
+#ifdef ESDM_OPENSSL_DRNG_HASH
+	rand = EVP_RAND_fetch(NULL, "HASH-DRBG", "fips=yes");
+#endif
+#ifdef ESDM_OPENSSL_DRNG_HMAC
+	rand = EVP_RAND_fetch(NULL, "HMAC-DRBG", "fips=yes");
+#endif
+	if (!rand)
+		goto out;
+
+	provider = EVP_RAND_get0_provider(rand);
+	if (provider && !strcmp(OSSL_PROVIDER_get0_name(provider), "fips"))
+		ret = 1;
+
+out:
+	EVP_RAND_free(rand);
+	return ret;
 }
 
 static int esdm_openssl_drbg_selftest(void)
@@ -573,7 +607,9 @@ out:
 }
 
 const struct esdm_drng_cb esdm_openssl_drbg_cb = {
+	.drng_type = ESDM_DRNG_TYPE_SP800_90A,
 	.drng_name = esdm_openssl_drbg_name,
+	.drng_fips_approved = esdm_openssl_drbg_fips_approved,
 	.drng_selftest = esdm_openssl_drbg_selftest,
 	.drng_alloc = esdm_openssl_drbg_alloc,
 	.drng_dealloc = esdm_openssl_drbg_dealloc,

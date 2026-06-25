@@ -149,6 +149,11 @@ static const char *esdm_leancrypto_drbg_name(void)
 	return "Leancrypto XDRBG with SHAKE256 core";
 }
 
+static int esdm_leancrypto_drbg_fips_approved(void)
+{
+	return 0;
+}
+
 static int esdm_leancrypto_drbg_selftest(void)
 {
 	/* leancrypto automatically self-tests the implementation */
@@ -156,7 +161,9 @@ static int esdm_leancrypto_drbg_selftest(void)
 }
 
 const struct esdm_drng_cb esdm_leancrypto_drbg_cb = {
+	.drng_type = ESDM_DRNG_TYPE_XDRBG,
 	.drng_name = esdm_leancrypto_drbg_name,
+	.drng_fips_approved = esdm_leancrypto_drbg_fips_approved,
 	.drng_selftest = esdm_leancrypto_drbg_selftest,
 	.drng_alloc = esdm_leancrypto_drbg_alloc,
 	.drng_dealloc = esdm_leancrypto_drbg_dealloc,

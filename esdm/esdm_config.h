@@ -296,6 +296,15 @@ void esdm_config_force_fips_set(enum esdm_config_force_fips val);
 int esdm_config_fips_enabled(void);
 
 /**
+ * @brief DRNG Manager configuration: Indicator whether FIPS mode is enabled
+ *        or cannot be determined
+ *
+ * @return 1 if FIPS mode is enabled, 0 if FIPS mode is disabled, < 0 on
+ *         determination errors
+ */
+int esdm_config_fips_status(void);
+
+/**
  * @brief DRNG Manager configuration: Indicator whether SP800-90C compliant mode
  *        is enabled (i.e. the ES oversampling is applied)
  *

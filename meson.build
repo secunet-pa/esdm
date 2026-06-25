@@ -168,6 +168,30 @@ if get_option('crypto_backend') == 'builtin'
 	endif
 endif
 
+if get_option('fips140')
+	if get_option('crypto_backend') == 'builtin' and \
+	   get_option('drng_chacha20').enabled()
+		error('FIPS 140 mode cannot be built with builtin drng_chacha20; use builtin Hash DRBG or OpenSSL instead')
+	endif
+
+	if get_option('crypto_backend') == 'builtin' and \
+	   not get_option('drng_hash_drbg').enabled()
+		error('FIPS 140 mode with builtin crypto requires drng_hash_drbg')
+	endif
+
+	if get_option('crypto_backend') == 'botan'
+		error('FIPS 140 mode cannot be built with the Botan backend')
+	endif
+
+	if get_option('crypto_backend') == 'leancrypto'
+		error('FIPS 140 mode cannot be built with the leancrypto backend')
+	endif
+
+	if get_option('crypto_backend') == 'gnutls'
+		error('FIPS 140 mode cannot be built with the GnuTLS backend')
+	endif
+endif
+
 if get_option('crypto_backend') == 'gnutls'
 	gnutls_dep = dependency('gnutls', version: '>= 3.5', required: true)
 endif

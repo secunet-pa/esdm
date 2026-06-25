@@ -221,6 +221,11 @@ static const char *esdm_gnutls_drbg_name(void)
 	return "GnuTLS SP800-90A CTR DRBG";
 }
 
+static int esdm_gnutls_drbg_fips_approved(void)
+{
+	return 0;
+}
+
 static int esdm_gnutls_drbg_selftest(void)
 {
 	static const uint8_t ent_nonce[] = {
@@ -302,7 +307,9 @@ out:
 }
 
 const struct esdm_drng_cb esdm_gnutls_drbg_cb = {
+	.drng_type = ESDM_DRNG_TYPE_SP800_90A,
 	.drng_name = esdm_gnutls_drbg_name,
+	.drng_fips_approved = esdm_gnutls_drbg_fips_approved,
 	.drng_selftest = esdm_gnutls_drbg_selftest,
 	.drng_alloc = esdm_gnutls_drbg_alloc,
 	.drng_dealloc = esdm_gnutls_drbg_dealloc,

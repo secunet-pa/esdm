@@ -80,6 +80,11 @@ static const char *esdm_chacha20_name(void)
 	return "builtin ChaCha20 DRNG";
 }
 
+static int esdm_chacha20_fips_approved(void)
+{
+	return 0;
+}
+
 static inline void chacha20_bswap32(uint32_t *ptr, uint32_t words)
 {
 	uint32_t i;
@@ -199,7 +204,9 @@ static int esdm_chacha20_drng_selftest(void)
 	return 0;
 }
 const struct esdm_drng_cb esdm_builtin_chacha20_cb = {
+	.drng_type = ESDM_DRNG_TYPE_CHACHA20,
 	.drng_name = esdm_chacha20_name,
+	.drng_fips_approved = esdm_chacha20_fips_approved,
 	.drng_selftest = esdm_chacha20_drng_selftest,
 	.drng_alloc = esdm_chacha20_alloc,
 	.drng_dealloc = esdm_chacha20_dealloc,

@@ -371,16 +371,22 @@ void esdm_config_force_fips_set(enum esdm_config_force_fips val)
 }
 
 DSO_PUBLIC
-int esdm_config_fips_enabled(void)
+int esdm_config_fips_status(void)
 {
 	/* FIPS 140 mode can only be set with FIPS-140 compile time option */
 #ifdef ESDM_FIPS140
 	if (esdm_config.force_fips == esdm_config_force_fips_unset)
-		return fips_enabled();
+		return fips_enabled_status();
 	return (esdm_config.force_fips >= esdm_config_force_fips_enabled);
 #else
 	return false;
 #endif
+}
+
+DSO_PUBLIC
+int esdm_config_fips_enabled(void)
+{
+	return (esdm_config_fips_status() > 0);
 }
 
 DSO_PUBLIC

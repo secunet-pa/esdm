@@ -378,6 +378,11 @@ static const char *esdm_botan_drbg_name(void)
 #endif
 }
 
+static int esdm_botan_drbg_fips_approved(void)
+{
+	return 0;
+}
+
 #ifdef ESDM_BOTAN_DRNG_CHACHA20
 static int esdm_botan_drbg_selftest_chacha20(void)
 {
@@ -974,7 +979,15 @@ static int esdm_botan_drbg_selftest(void)
 }
 
 const struct esdm_drng_cb esdm_botan_drbg_cb = {
+#if defined(ESDM_BOTAN_DRNG_CHACHA20)
+	.drng_type = ESDM_DRNG_TYPE_CHACHA20,
+#elif defined(ESDM_BOTAN_DRNG_HMAC)
+	.drng_type = ESDM_DRNG_TYPE_SP800_90A,
+#else
+#error "Unsupported Botan DRNG type"
+#endif
 	.drng_name = esdm_botan_drbg_name,
+	.drng_fips_approved = esdm_botan_drbg_fips_approved,
 	.drng_selftest = esdm_botan_drbg_selftest,
 	.drng_alloc = esdm_botan_drbg_alloc,
 	.drng_dealloc = esdm_botan_drbg_dealloc,
