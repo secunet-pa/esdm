@@ -20,6 +20,14 @@ if get_option('es_cpu').enabled()
 	)
 
 	test('ES CPU', es_cpu_tester)
+
+	es_cpu_riscv_tester = executable(
+		'es_cpu_riscv_tester',
+		[ 'es_cpu_riscv_test.c' ],
+		include_directories: include_dirs_server,
+	)
+
+	test('ES CPU RISC-V buffer handling', es_cpu_riscv_tester)
 endif
 
 if get_option('es_kernel').enabled()
