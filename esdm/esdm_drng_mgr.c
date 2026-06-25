@@ -1004,11 +1004,14 @@ static int esdm_drng_sleep_while_not_all_nodes_seeded(unsigned int nonblock)
 
 static int esdm_drng_sleep_while_nonoperational(unsigned int nonblock)
 {
-	esdm_force_fully_seeded();
 	if (esdm_state_operational())
 		return 0;
 	if (nonblock)
 		return -EAGAIN;
+
+	esdm_force_fully_seeded();
+	if (esdm_state_operational())
+		return 0;
 	thread_wait_event(&esdm_init_wait,
 			  esdm_state_operational() &&
 				  !atomic_read(&esdm_drng_mgr_terminate));
