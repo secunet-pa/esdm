@@ -22,6 +22,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +46,9 @@ static inline int aligned(const uint8_t *ptr, uint32_t alignmask)
 
 uint32_t esdm_online_nodes(void);
 uint32_t esdm_curr_node(void);
+uid_t esdm_ipc_expected_uid(void);
+int esdm_validate_named_semaphore(const char *semname, uid_t expected_uid);
+int esdm_validate_sysv_shm(int shmid, size_t min_size, uid_t expected_uid);
 ssize_t esdm_safe_read(int fd, uint8_t *buf, size_t buflen);
 ssize_t esdm_safe_write(int fd, uint8_t *buf, size_t buflen);
 void may_enable_memory_debugging(void);
