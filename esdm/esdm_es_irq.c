@@ -48,7 +48,7 @@ static enum esdm_es_data_size esdm_irq_data_size = esdm_es_data_equal;
 static DEFINE_MUTEX_UNLOCKED(irq_mutex);
 
 #if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
-static struct esdm_es_buf irq_buf;
+static struct esdm_es_buf irq_buf = ESDM_ES_BUF_INIT;
 static bool irq_buf_alloced = false;
 
 static void esdm_irq_buf_fill(struct entropy_es *eb_es,

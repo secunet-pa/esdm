@@ -44,7 +44,7 @@ static int esdm_hwrand_fd = -1;
 static DEFINE_MUTEX_UNLOCKED(hwrand_mutex);
 
 #if (ESDM_HWRAND_ENTROPY_BLOCKS != 0)
-static struct esdm_es_buf hwrand_buf;
+static struct esdm_es_buf hwrand_buf = ESDM_ES_BUF_INIT;
 static bool hwrand_buf_alloced = false;
 #endif
 

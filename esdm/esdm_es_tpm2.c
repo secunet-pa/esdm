@@ -42,7 +42,7 @@ static int tpm2_fd = -1;
 static DEFINE_MUTEX_UNLOCKED(tpm2_mutex);
 
 #if (ESDM_TPM2_ENTROPY_BLOCKS != 0)
-static struct esdm_es_buf tpm2_buf;
+static struct esdm_es_buf tpm2_buf = ESDM_ES_BUF_INIT;
 static bool tpm2_buf_alloced = false;
 #endif
 
