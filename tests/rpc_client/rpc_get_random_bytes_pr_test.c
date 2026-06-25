@@ -17,6 +17,7 @@
  * DAMAGE.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -29,7 +30,7 @@ int main(int argc, char *argv[])
 	uint8_t buf[32];
 	uint8_t zero[sizeof(buf)];
 	size_t count = 10;
-	int ret;
+	int ret = 0;
 
 	(void)argc;
 	(void)argv;
@@ -52,18 +53,21 @@ int main(int argc, char *argv[])
 		memset(buf, 0, sizeof(buf));
 
 		rc = esdm_rpcc_get_random_bytes_pr(buf, sizeof(buf));
-		if (rc < 0) {
-			ret = (int)ret;
-			goto out;
-		}
-
-		if (!memcmp(zero, buf, sizeof(buf))) {
-			printf("output buffer is zero!\n");
+		if (rc != -EAGAIN) {
+			printf("non-blocking PR RPC returned %zd instead of -EAGAIN\n",
+			       rc);
 			ret = 1;
 			goto out;
 		}
 
-		count--;
+		if (!memcmp(zero, buf, sizeof(buf))) {
+			count--;
+			continue;
+		}
+
+		printf("RPC PR request modified output buffer on -EAGAIN\n");
+		ret = 1;
+		goto out;
 	}
 
 out:

@@ -704,7 +704,7 @@ static bool esdm_drng_must_reseed(struct esdm_drng *drng, bool dec_requests)
  * * >=0 returning the returned number of bytes
  */
 static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
-			     size_t outbuflen)
+			     size_t outbuflen, bool nonblock)
 {
 	/* produce max. 128 Byte in pr mode without yielding */
 	const size_t pr_yield_iterations =
@@ -790,43 +790,42 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 		/*
 		 * Handle prediction resistance requests.
 		 *
-		 * Note, as we do not reseed before the generate call, it
-		 * implies that this code path is only truly producing
-		 * prediction resistance bits following the definition of
-		 * SP800-90A with a separate DRBG instance that is dedicated to
-		 * the PR operation. A DRBG instance that would be both used for
-		 * non-PR and PR behavior would not comply with the definition
-		 * of SP800-90A.
+		 * Always reseed the dedicated PR DRNG from the entropy sources
+		 * immediately before generating output so each request uses fresh
+		 * entropy. Also, never return more data than the request-time
+		 * reseed provided.
 		 */
 		if (pr) {
-			/* If async reseed did not deliver entropy, try now */
-			if (!drng->fully_seeded) {
-				uint32_t collected_ent_bits;
+			uint32_t collected_ent_bits;
 
-				/* If we cannot get the pool lock, try again. */
-				if (!esdm_pool_trylock()) {
-					mutex_w_unlock(&drng->lock);
-					continue;
-				}
-
-				collected_ent_bits = esdm_drng_seed_es_nolock(
-					drng, "regular");
-
-				esdm_pool_unlock();
-
-				/* If no new entropy was received, stop now. */
-				if (!collected_ent_bits) {
-					mutex_w_unlock(&drng->lock);
-					goto out;
-				}
-
-				/* If no new entropy was received, stop now. */
-				todo = min_uint32(todo,
-						  collected_ent_bits >> 3);
+			/* If we cannot get the pool lock, back off or fail fast. */
+			if (!esdm_pool_trylock()) {
+				mutex_w_unlock(&drng->lock);
+				if (nonblock)
+					return processed ? processed : -EAGAIN;
+				nanosleep(&poll_ts, NULL);
+				continue;
 			}
+
+			collected_ent_bits =
+				esdm_drng_seed_es_nolock(drng, "prediction resistance");
+
+			esdm_pool_unlock();
+
+			/* If no new entropy was received, stop now. */
+			if (!collected_ent_bits) {
+				mutex_w_unlock(&drng->lock);
+				goto out;
+			}
+
+			todo = min_uint32(todo, collected_ent_bits >> 3);
 
 			/* Do not produce more than DRNG security strength. */
 			todo = min_uint32(todo, esdm_security_strength() >> 3);
+			if (!todo) {
+				mutex_w_unlock(&drng->lock);
+				goto out;
+			}
 		}
 
 		/* Now, generate random bits from the properly seeded DRNG. */
@@ -858,7 +857,8 @@ out:
 	return processed;
 }
 
-static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr)
+static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen,
+				 bool pr, bool nonblock)
 {
 	struct esdm_drng **esdm_drng = esdm_drng_get_instances();
 	struct esdm_drng *drng = &esdm_drng_init;
@@ -909,7 +909,7 @@ static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr)
 			"Using DRNG instance on node 0 to service generate request\n");
 	}
 
-	CKINT(esdm_drng_get(drng, outbuf, outbuflen));
+	CKINT(esdm_drng_get(drng, outbuf, outbuflen, nonblock));
 
 out:
 	esdm_drng_put_instances();
@@ -1113,7 +1113,7 @@ ssize_t esdm_get_random_bytes_pr(uint8_t *buf, size_t nbytes)
 	if (mutex_w_trylock(&esdm_pr_lock) != 0)
 		return -EAGAIN;
 
-	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true);
+	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true, false);
 	mutex_w_unlock(&esdm_pr_lock);
 	return ret;
 }
@@ -1121,24 +1121,21 @@ ssize_t esdm_get_random_bytes_pr(uint8_t *buf, size_t nbytes)
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes_pr_noblock(uint8_t *buf, size_t nbytes)
 {
-	static DEFINE_MUTEX_W_UNLOCKED(esdm_pr_lock);
 	ssize_t ret = esdm_drng_sleep_while_nonoperational(1);
+
+	(void)buf;
+	(void)nbytes;
 
 	if (ret)
 		return ret;
 
 	/*
-	 * We only allow one call in flight which is a precaution that
-	 * a caller cannot flood the RPC lines with requests to the slow
-	 * PR DRNG and cause a denial of service to the others.
+	 * Prediction-resistant requests require a synchronous reseed from the
+	 * entropy sources immediately before generation. As entropy sources may
+	 * block, the non-blocking API must fail fast instead of attempting the
+	 * reseed and sleeping.
 	 */
-	if (mutex_w_trylock(&esdm_pr_lock) != 0) {
-		return -EAGAIN;
-	}
-	ret = esdm_drng_get_sleep(buf, (uint32_t)nbytes, true);
-	mutex_w_unlock(&esdm_pr_lock);
-
-	return ret;
+	return -EAGAIN;
 }
 
 DSO_PUBLIC
@@ -1148,18 +1145,18 @@ ssize_t esdm_get_random_bytes_full_noblock(uint8_t *buf, size_t nbytes)
 
 	if (ret)
 		return ret;
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, true);
 }
 
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes_full(uint8_t *buf, size_t nbytes)
 {
 	esdm_drng_sleep_while_nonoperational(0);
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, false);
 }
 
 DSO_PUBLIC
 ssize_t esdm_get_random_bytes(uint8_t *buf, size_t nbytes)
 {
-	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false);
+	return esdm_drng_get_sleep(buf, (uint32_t)nbytes, false, false);
 }
