@@ -28,7 +28,16 @@
 
 #define ESDM_CPU_ES_IMPLEMENTED
 
-static inline uint32_t riscv_seed(void)
+#define RISCV_SEED_OPST_SHIFT	30U
+#define RISCV_SEED_OPST_BIST	0U
+#define RISCV_SEED_OPST_WAIT	1U
+#define RISCV_SEED_OPST_ES16	2U
+#define RISCV_SEED_OPST_DEAD	3U
+#define RISCV_SEED_ENTROPY_MASK	0xFFFFU
+#define RISCV_SEED_RETRY_LOOPS	1024U
+
+#ifndef RISCV_SEED_READ
+static inline uint32_t riscv_seed_read(void)
 {
 	uint32_t data;
 
@@ -36,15 +45,48 @@ static inline uint32_t riscv_seed(void)
 
 	return data;
 }
+#define RISCV_SEED_READ() riscv_seed_read()
+#endif
+
+static inline bool riscv_seed(uint32_t *seed_val)
+{
+	uint32_t data, opst;
+	unsigned int tries;
+
+	if (!seed_val)
+		return false;
+
+	for (tries = 0; tries < RISCV_SEED_RETRY_LOOPS; tries++) {
+		data = RISCV_SEED_READ();
+		opst = data >> RISCV_SEED_OPST_SHIFT;
+		if (opst == RISCV_SEED_OPST_DEAD)
+			return false;
+		if (opst == RISCV_SEED_OPST_ES16) {
+			*seed_val = data & RISCV_SEED_ENTROPY_MASK;
+			return true;
+		}
+	}
+
+	return false;
+}
 
 static inline bool cpu_es_get(unsigned long *buf)
 {
+	unsigned long data = 0;
+	uint32_t seed = 0;
 	unsigned int i = 0;
 
-	for (i = 0; i < sizeof(unsigned long);
-	     i += sizeof(uint32_t), buf += sizeof(uint32_t))
-		*buf = riscv_seed();
+	if (!buf)
+		return false;
 
+	for (i = 0; i < (sizeof(data) / sizeof(seed)); i++) {
+		if (!riscv_seed(&seed))
+			return false;
+
+		data |= ((unsigned long)seed) << (i * 32U);
+	}
+
+	*buf = data;
 	return true;
 }
 
@@ -52,7 +94,7 @@ static inline unsigned int cpu_es_multiplier(void)
 {
 	/*
 	 * riscv-crypto-spec-scalar-1.0.0-rc6.pdf section 4.2 defines
-	 * this requirement.
+	 * that each 32-bit SEED sample carries 16 bits of entropy.
 	 */
 	return 2;
 }

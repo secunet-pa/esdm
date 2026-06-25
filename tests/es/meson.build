@@ -19,7 +19,14 @@ if get_option('es_cpu').enabled()
 		link_with: esdm_static_lib,
 	)
 
+	es_cpu_riscv_seed_tester = executable(
+		'es_cpu_riscv_seed_tester',
+		[ 'es_cpu_riscv_seed_test.c' ],
+		include_directories: include_dirs_server,
+	)
+
 	test('ES CPU', es_cpu_tester)
+	test('ES CPU RISC-V seed', es_cpu_riscv_seed_tester)
 endif
 
 if get_option('es_kernel').enabled()
