@@ -398,15 +398,15 @@ static void esdm_time_process_common(u64 time, void (*add_time)(u64 data))
 static void esdm_time_process(void)
 {
 	u64 now_time = random_get_entropy();
+	u64 gcd = esdm_gcd_get();
 
-	if (unlikely(!esdm_gcd_tested())) {
+	if (unlikely(!gcd)) {
 		/* When GCD is unknown, we process the full time stamp */
 		esdm_time_process_common(now_time, esdm_irq_array_add);
 		esdm_gcd_add_value(now_time);
 	} else {
 		/* GCD is known and applied */
-		esdm_time_process_common(now_time / esdm_gcd_get(),
-					 esdm_irq_array_add);
+		esdm_time_process_common(now_time / gcd, esdm_irq_array_add);
 	}
 
 	esdm_irq_perf_time(now_time);
