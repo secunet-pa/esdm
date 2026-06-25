@@ -18,6 +18,10 @@
 /* Is high-resolution timer present? */
 static bool esdm_highres_timer_val = false;
 
+/* Number of time stamps sampled to validate timer resolution */
+#define ESDM_HIRES_SAMPLE_SIZE 1000
+#define ESDM_HIRES_MIN_CHANGES (ESDM_HIRES_SAMPLE_SIZE / 10)
+
 /* Number of time stamps analyzed to calculate a GCD */
 #define ESDM_GCD_WINDOW_SIZE 100
 static u64 esdm_gcd_history[ESDM_GCD_WINDOW_SIZE];
@@ -118,14 +122,42 @@ bool esdm_highres_timer(void)
 	return esdm_highres_timer_val;
 }
 
+static bool esdm_highres_timer_test(void)
+{
+	unsigned long flags;
+	bool highres = false;
+	u32 prev;
+	unsigned int i;
+	unsigned int changes = 0;
+
+	/*
+	 * A coarse timer may have non-zero low bits, yet still only advance at
+	 * tick granularity. Require repeated changes of the low 32 bits while
+	 * sampling in a tight loop before enabling timer-based entropy sources.
+	 */
+	local_irq_save(flags);
+	prev = (u32)random_get_entropy();
+
+	for (i = 0; i < ESDM_HIRES_SAMPLE_SIZE; i++) {
+		u32 now = (u32)random_get_entropy();
+
+		if (now == prev)
+			continue;
+
+		prev = now;
+		if (++changes >= ESDM_HIRES_MIN_CHANGES) {
+			highres = true;
+			break;
+		}
+	}
+
+	local_irq_restore(flags);
+	return highres;
+}
+
 int __init esdm_init_time_source(void)
 {
-	static const u64 ESDM_DATA_WORD_MASK = 0xFFFFFFFF;
-
-	/* check if the lower 32 bit of the timestamp
-	 * already sufficiently change */
-	if ((random_get_entropy() & ESDM_DATA_WORD_MASK) ||
-	    (random_get_entropy() & ESDM_DATA_WORD_MASK)) {
+	if (esdm_highres_timer_test()) {
 		/*
 		 * As the highres timer is identified here, previous interrupts
 		 * obtained during boot time are treated like a lowres-timer
