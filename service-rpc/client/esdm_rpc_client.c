@@ -52,8 +52,21 @@ struct esdm_rpcc_write_buf {
 	esdm_rpc_client_connection_t *rpc_conn;
 };
 
+
 static void register_fork_handler_unprivileged(void);
 static void register_fork_handler_privileged(void);
+static void register_rpc_fork_handlers_once(void);
+static void fork_prepare_rpc(void);
+static void fork_parent_rpc(void);
+static void fork_child_rpc(void);
+static void fork_child_unprivileged(void);
+static void fork_child_privileged(void);
+static void esdm_client_invoke_after_fork(ProtobufCService *service,
+					      unsigned int method_index,
+					      const ProtobufCMessage *input,
+					      ProtobufCClosure closure,
+					      void *closure_data);
+static void esdm_client_destroy_after_fork(ProtobufCService *service);
 
 static void reset_conn_socket(esdm_rpc_client_connection_t *rpc_conn)
 {
@@ -559,6 +572,25 @@ static void esdm_client_destroy(ProtobufCService *service)
 	mutex_w_unlock(&rpc_conn->lock);
 }
 
+static void esdm_client_invoke_after_fork(ProtobufCService *service,
+					      unsigned int method_index,
+					      const ProtobufCMessage *input,
+					      ProtobufCClosure closure,
+					      void *closure_data)
+{
+	ProtobufCMessage *msg = ERR_PTR(-ESHUTDOWN);
+
+	(void)service;
+	(void)method_index;
+	(void)input;
+	closure(msg, closure_data);
+}
+
+static void esdm_client_destroy_after_fork(ProtobufCService *service)
+{
+	(void)service;
+}
+
 static int esdm_init_proto_service(const ProtobufCServiceDescriptor *descriptor,
 				   const char *socketname,
 				   esdm_rpcc_interrupt_func_t interrupt_func,
@@ -590,6 +622,43 @@ out:
 	return ret;
 }
 
+static int esdm_rpcc_wait_conn_array_idle(
+	esdm_rpc_client_connection_t *rpc_conn_array, uint32_t num_conn)
+{
+	struct timespec abstime;
+	esdm_rpc_client_connection_t *rpc_conn_p;
+	uint32_t i;
+	int lock_res;
+
+	for (i = 0, rpc_conn_p = rpc_conn_array; i < num_conn;
+	     i++, rpc_conn_p++) {
+		clock_gettime(CLOCK_MONOTONIC, &abstime);
+		abstime.tv_sec += 1;
+		lock_res = mutex_w_timedlock(&rpc_conn_p->ref_cnt, &abstime);
+		if (lock_res)
+			return lock_res;
+		mutex_w_unlock(&rpc_conn_p->ref_cnt);
+	}
+
+	return 0;
+}
+
+static void esdm_rpcc_destroy_conn_array(
+	esdm_rpc_client_connection_t *rpc_conn_array, uint32_t num_conn)
+{
+	esdm_rpc_client_connection_t *rpc_conn_p;
+	uint32_t i;
+
+	for (i = 0, rpc_conn_p = rpc_conn_array; i < num_conn;
+	     i++, rpc_conn_p++) {
+		/* Terminate the handle */
+		esdm_fini_proto_service(rpc_conn_p);
+	}
+
+	free(rpc_conn_array);
+}
+
+
 /******************************************************************************
  * General service handlers
  ******************************************************************************/
@@ -613,9 +682,11 @@ static uint32_t esdm_rpcc_curr_node(void)
 }
 
 static void esdm_rpcc_fini_service(esdm_rpc_client_connection_t **rpc_conn,
-				   uint32_t *num)
+				   uint32_t *num,
+				   mutex_w_t *service_lock,
+				   bool *fini_pending,
+				   bool *cleanup_active)
 {
-	struct timespec abstime;
 	esdm_rpc_client_connection_t *rpc_conn_array;
 	esdm_rpc_client_connection_t *rpc_conn_p;
 	uint32_t i, num_conn = *num;
@@ -624,10 +695,15 @@ static void esdm_rpcc_fini_service(esdm_rpc_client_connection_t **rpc_conn,
 	/* Atomic exchange */
 	*num = 0;
 	rpc_conn_array = __sync_lock_test_and_set(rpc_conn, NULL);
-	if (!rpc_conn_array)
+	if (!rpc_conn_array) {
+		*fini_pending = false;
+		*cleanup_active = false;
 		return;
+	}
 
 	rpc_conn_p = rpc_conn_array;
+	*fini_pending = true;
+	*cleanup_active = false;
 
 	esdm_test_shm_status_fini();
 
@@ -636,28 +712,25 @@ static void esdm_rpcc_fini_service(esdm_rpc_client_connection_t **rpc_conn,
 		atomic_set(&rpc_conn_p->state, esdm_rpcc_in_termination);
 
 	/*
-	 * Wait until the processing for a connection completed and then delete
-	 * it.
+	 * Wait until processing completed and then destroy the handles. If one
+	 * connection is still busy after the timeout, defer cleanup to a detached
+	 * thread so the caller does not block while live connection state stays
+	 * allocated until it can be reclaimed safely.
 	 */
-	for (i = 0, rpc_conn_p = rpc_conn_array; i < num_conn;
-	     i++, rpc_conn_p++) {
-		/*
-		 * Do not wait forever as during shutdown, the thread using
-		 * the handle may have been already killed. In this case,
-		 * we want to avoid a deadlock as the lock will not be released
-		 * by a killed thread.
-		 */
-		clock_gettime(CLOCK_MONOTONIC, &abstime);
-		abstime.tv_sec += 1;
-		lock_res = mutex_w_timedlock(&rpc_conn_p->ref_cnt, &abstime);
-		if (lock_res == 0 || lock_res == ETIMEDOUT)
-			mutex_w_unlock(&rpc_conn_p->ref_cnt);
-
-		/* Terminate the handle */
-		esdm_fini_proto_service(rpc_conn_p);
+	lock_res = esdm_rpcc_wait_conn_array_idle(rpc_conn_array, num_conn);
+	if (lock_res) {
+		*rpc_conn = rpc_conn_array;
+		*num = num_conn;
+		*cleanup_active = false;
+		esdm_logger(LOGGER_WARN, LOGGER_C_RPC,
+			    "RPC client teardown deferred (lock result %d), shutdown remains pending until retried\n",
+			    lock_res);
+		return;
 	}
 
-	free(rpc_conn_array);
+	esdm_rpcc_destroy_conn_array(rpc_conn_array, num_conn);
+	*fini_pending = false;
+	*cleanup_active = false;
 }
 
 static int esdm_rpcc_init_service(const ProtobufCServiceDescriptor *descriptor,
@@ -681,6 +754,13 @@ static int esdm_rpcc_init_service(const ProtobufCServiceDescriptor *descriptor,
 	 * double free.
 	 */
 	if (tmp) {
+		/*
+		 * If the existing service is in teardown, the caller must retry
+		 * after cleanup completed.
+		 */
+		if (atomic_read(&tmp->state) != esdm_rpcc_initialized)
+			return -EBUSY;
+
 		/*
 		 * If the existing nodes are already sufficient, do not allocate
 		 * more.
@@ -821,13 +901,29 @@ static void esdm_rpcc_put_service(esdm_rpc_client_connection_t *rpc_conn)
  ******************************************************************************/
 static esdm_rpc_client_connection_t *unpriv_rpc_conn = NULL;
 static uint32_t unpriv_rpc_conn_num = 0;
+static bool unpriv_rpc_conn_fini_pending = false;
+static bool unpriv_rpc_conn_cleanup_active = false;
+static bool unpriv_rpc_conn_after_fork = false;
+static DEFINE_MUTEX_W_UNLOCKED(unpriv_rpc_conn_lock);
 
 DSO_PUBLIC
 int esdm_rpcc_get_unpriv_service(esdm_rpc_client_connection_t **rpc_conn,
 				 void *int_data)
 {
-	return esdm_rpcc_get_service(unpriv_rpc_conn, unpriv_rpc_conn_num,
-				     rpc_conn, int_data);
+	int ret;
+
+	mutex_w_lock(&unpriv_rpc_conn_lock);
+	register_fork_handler_unprivileged();
+	if (unpriv_rpc_conn_fini_pending) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
+
+	ret = esdm_rpcc_get_service(unpriv_rpc_conn, unpriv_rpc_conn_num,
+				    rpc_conn, int_data);
+out:
+	mutex_w_unlock(&unpriv_rpc_conn_lock);
+	return ret;
 }
 
 DSO_PUBLIC
@@ -839,17 +935,46 @@ void esdm_rpcc_put_unpriv_service(esdm_rpc_client_connection_t *rpc_conn)
 DSO_PUBLIC
 int esdm_rpcc_init_unpriv_service(esdm_rpcc_interrupt_func_t interrupt_func)
 {
-	register_fork_handler_unprivileged();
+	int ret;
 
-	return esdm_rpcc_init_service(&unpriv_access__descriptor,
-				      ESDM_RPC_UNPRIV_SOCKET, interrupt_func,
-				      &unpriv_rpc_conn, &unpriv_rpc_conn_num);
+	mutex_w_lock(&unpriv_rpc_conn_lock);
+	register_fork_handler_unprivileged();
+	if (unpriv_rpc_conn_fini_pending) {
+		if (unpriv_rpc_conn) {
+			esdm_rpcc_fini_service(&unpriv_rpc_conn, &unpriv_rpc_conn_num,
+				       &unpriv_rpc_conn_lock,
+				       &unpriv_rpc_conn_fini_pending,
+				       &unpriv_rpc_conn_cleanup_active);
+		}
+		if (unpriv_rpc_conn_fini_pending) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
+
+	ret = esdm_rpcc_init_service(&unpriv_access__descriptor,
+				     ESDM_RPC_UNPRIV_SOCKET, interrupt_func,
+				     &unpriv_rpc_conn, &unpriv_rpc_conn_num);
+out:
+	mutex_w_unlock(&unpriv_rpc_conn_lock);
+	return ret;
 }
 
 DSO_PUBLIC
 void esdm_rpcc_fini_unpriv_service(void)
 {
-	esdm_rpcc_fini_service(&unpriv_rpc_conn, &unpriv_rpc_conn_num);
+	mutex_w_lock(&unpriv_rpc_conn_lock);
+	register_fork_handler_unprivileged();
+	if (!unpriv_rpc_conn &&
+	    (!unpriv_rpc_conn_fini_pending || unpriv_rpc_conn_cleanup_active))
+		goto out;
+
+	esdm_rpcc_fini_service(&unpriv_rpc_conn, &unpriv_rpc_conn_num,
+			       &unpriv_rpc_conn_lock,
+			       &unpriv_rpc_conn_fini_pending,
+			       &unpriv_rpc_conn_cleanup_active);
+out:
+	mutex_w_unlock(&unpriv_rpc_conn_lock);
 }
 
 /******************************************************************************
@@ -857,13 +982,29 @@ void esdm_rpcc_fini_unpriv_service(void)
  ******************************************************************************/
 static esdm_rpc_client_connection_t *priv_rpc_conn = NULL;
 static uint32_t priv_rpc_conn_num = 0;
+static bool priv_rpc_conn_fini_pending = false;
+static bool priv_rpc_conn_cleanup_active = false;
+static bool priv_rpc_conn_after_fork = false;
+static DEFINE_MUTEX_W_UNLOCKED(priv_rpc_conn_lock);
 
 DSO_PUBLIC
 int esdm_rpcc_get_priv_service(esdm_rpc_client_connection_t **rpc_conn,
 			       void *int_data)
 {
-	return esdm_rpcc_get_service(priv_rpc_conn, priv_rpc_conn_num, rpc_conn,
-				     int_data);
+	int ret;
+
+	mutex_w_lock(&priv_rpc_conn_lock);
+	register_fork_handler_privileged();
+	if (priv_rpc_conn_fini_pending) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
+
+	ret = esdm_rpcc_get_service(priv_rpc_conn, priv_rpc_conn_num, rpc_conn,
+				    int_data);
+out:
+	mutex_w_unlock(&priv_rpc_conn_lock);
+	return ret;
 }
 
 DSO_PUBLIC
@@ -875,17 +1016,46 @@ void esdm_rpcc_put_priv_service(esdm_rpc_client_connection_t *rpc_conn)
 DSO_PUBLIC
 int esdm_rpcc_init_priv_service(esdm_rpcc_interrupt_func_t interrupt_func)
 {
-	register_fork_handler_privileged();
+	int ret;
 
-	return esdm_rpcc_init_service(&priv_access__descriptor,
-				      ESDM_RPC_PRIV_SOCKET, interrupt_func,
-				      &priv_rpc_conn, &priv_rpc_conn_num);
+	mutex_w_lock(&priv_rpc_conn_lock);
+	register_fork_handler_privileged();
+	if (priv_rpc_conn_fini_pending) {
+		if (priv_rpc_conn) {
+			esdm_rpcc_fini_service(&priv_rpc_conn, &priv_rpc_conn_num,
+				       &priv_rpc_conn_lock,
+				       &priv_rpc_conn_fini_pending,
+				       &priv_rpc_conn_cleanup_active);
+		}
+		if (priv_rpc_conn_fini_pending) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
+
+	ret = esdm_rpcc_init_service(&priv_access__descriptor,
+				     ESDM_RPC_PRIV_SOCKET, interrupt_func,
+				     &priv_rpc_conn, &priv_rpc_conn_num);
+out:
+	mutex_w_unlock(&priv_rpc_conn_lock);
+	return ret;
 }
 
 DSO_PUBLIC
 void esdm_rpcc_fini_priv_service(void)
 {
-	esdm_rpcc_fini_service(&priv_rpc_conn, &priv_rpc_conn_num);
+	mutex_w_lock(&priv_rpc_conn_lock);
+	register_fork_handler_privileged();
+	if (!priv_rpc_conn &&
+	    (!priv_rpc_conn_fini_pending || priv_rpc_conn_cleanup_active))
+		goto out;
+
+	esdm_rpcc_fini_service(&priv_rpc_conn, &priv_rpc_conn_num,
+			       &priv_rpc_conn_lock,
+			       &priv_rpc_conn_fini_pending,
+			       &priv_rpc_conn_cleanup_active);
+out:
+	mutex_w_unlock(&priv_rpc_conn_lock);
 }
 
 /******************************************************************************
@@ -893,15 +1063,23 @@ void esdm_rpcc_fini_priv_service(void)
  ******************************************************************************/
 static pid_t owner_pid_unprivileged = -1;
 static pid_t owner_pid_privileged = -1;
+static pthread_once_t rpc_fork_handlers_once = PTHREAD_ONCE_INIT;
 
 /* does nothing, if no connections were allocated and nums are 0 */
 static void cleanup_after_fork_unprivileged(void)
 {
 	uint32_t i;
 
+	unpriv_rpc_conn_fini_pending = false;
+	unpriv_rpc_conn_cleanup_active = false;
+	unpriv_rpc_conn_after_fork = false;
+
 	/* close all unprivileged sockets and reinit robust mutexes */
 	for (i = 0; i < unpriv_rpc_conn_num; ++i) {
 		reset_conn_socket(&unpriv_rpc_conn[i]);
+		unpriv_rpc_conn[i].service.invoke = esdm_client_invoke;
+		unpriv_rpc_conn[i].service.destroy = esdm_client_destroy;
+		atomic_set(&unpriv_rpc_conn[i].state, esdm_rpcc_initialized);
 		mutex_w_destroy(&unpriv_rpc_conn[i].ref_cnt);
 		mutex_w_destroy(&unpriv_rpc_conn[i].lock);
 		mutex_w_init(&unpriv_rpc_conn[i].ref_cnt, 0, 0);
@@ -914,9 +1092,16 @@ static void cleanup_after_fork_privileged(void)
 {
 	uint32_t i;
 
+	priv_rpc_conn_fini_pending = false;
+	priv_rpc_conn_cleanup_active = false;
+	priv_rpc_conn_after_fork = false;
+
 	/* close all privileged sockets and reinit robust mutexes */
 	for (i = 0; i < priv_rpc_conn_num; ++i) {
 		reset_conn_socket(&priv_rpc_conn[i]);
+		priv_rpc_conn[i].service.invoke = esdm_client_invoke;
+		priv_rpc_conn[i].service.destroy = esdm_client_destroy;
+		atomic_set(&priv_rpc_conn[i].state, esdm_rpcc_initialized);
 		mutex_w_destroy(&priv_rpc_conn[i].ref_cnt);
 		mutex_w_destroy(&priv_rpc_conn[i].lock);
 		mutex_w_init(&priv_rpc_conn[i].ref_cnt, 0, 0);
@@ -924,19 +1109,114 @@ static void cleanup_after_fork_privileged(void)
 	}
 }
 
+static void register_rpc_fork_handlers_once(void)
+{
+	pthread_atfork(&fork_prepare_rpc, &fork_parent_rpc, &fork_child_rpc);
+}
+
+static void fork_lock_conn_array(esdm_rpc_client_connection_t *rpc_conn_array,
+				 uint32_t num_conn)
+{
+	esdm_rpc_client_connection_t *rpc_conn_p;
+	uint32_t i;
+
+	for (i = 0, rpc_conn_p = rpc_conn_array; i < num_conn;
+	     i++, rpc_conn_p++) {
+		mutex_w_lock(&rpc_conn_p->ref_cnt);
+		mutex_w_lock(&rpc_conn_p->lock);
+	}
+}
+
+static void fork_unlock_conn_array(esdm_rpc_client_connection_t *rpc_conn_array,
+				   uint32_t num_conn)
+{
+	esdm_rpc_client_connection_t *rpc_conn_p;
+	uint32_t i;
+
+	for (i = 0, rpc_conn_p = rpc_conn_array; i < num_conn;
+	     i++, rpc_conn_p++) {
+		mutex_w_unlock(&rpc_conn_p->lock);
+		mutex_w_unlock(&rpc_conn_p->ref_cnt);
+	}
+}
+
+static void fork_prepare_rpc(void)
+{
+	mutex_w_lock(&unpriv_rpc_conn_lock);
+	mutex_w_lock(&priv_rpc_conn_lock);
+	fork_lock_conn_array(unpriv_rpc_conn, unpriv_rpc_conn_num);
+	fork_lock_conn_array(priv_rpc_conn, priv_rpc_conn_num);
+}
+
+static void fork_parent_rpc(void)
+{
+	fork_unlock_conn_array(priv_rpc_conn, priv_rpc_conn_num);
+	fork_unlock_conn_array(unpriv_rpc_conn, unpriv_rpc_conn_num);
+	mutex_w_unlock(&priv_rpc_conn_lock);
+	mutex_w_unlock(&unpriv_rpc_conn_lock);
+}
+
+static void fork_child_rpc(void)
+{
+	fork_child_unprivileged();
+	fork_child_privileged();
+	fork_unlock_conn_array(priv_rpc_conn, priv_rpc_conn_num);
+	fork_unlock_conn_array(unpriv_rpc_conn, unpriv_rpc_conn_num);
+	mutex_w_unlock(&priv_rpc_conn_lock);
+	mutex_w_unlock(&unpriv_rpc_conn_lock);
+}
+
 /* need different handlers in order to not interfere with the other case, when opened
  * in two threads at different times */
+static void fork_child_unprivileged(void)
+{
+	uint32_t i;
+
+	owner_pid_unprivileged = getpid();
+	unpriv_rpc_conn_after_fork = true;
+
+	for (i = 0; i < unpriv_rpc_conn_num; ++i) {
+		if (unpriv_rpc_conn[i].fd >= 0)
+			close(unpriv_rpc_conn[i].fd);
+		unpriv_rpc_conn[i].fd = -1;
+		unpriv_rpc_conn[i].last_used.tv_sec = 0;
+		unpriv_rpc_conn[i].last_used.tv_nsec = 0;
+		unpriv_rpc_conn[i].service.invoke = esdm_client_invoke_after_fork;
+		unpriv_rpc_conn[i].service.destroy = esdm_client_destroy_after_fork;
+		atomic_set(&unpriv_rpc_conn[i].state, esdm_rpcc_in_termination);
+	}
+}
+
 static void register_fork_handler_unprivileged(void)
 {
 	/* handlers stay registered after fork, only register once */
+	pthread_once(&rpc_fork_handlers_once, register_rpc_fork_handlers_once);
 	if (owner_pid_unprivileged == -1) {
-		pthread_atfork(NULL, NULL, &register_fork_handler_unprivileged);
-	}
-
-	/* also works in the initial call */
-	if (getpid() != owner_pid_unprivileged) {
 		owner_pid_unprivileged = getpid();
 		cleanup_after_fork_unprivileged();
+		return;
+	}
+
+	if (unpriv_rpc_conn_after_fork)
+		cleanup_after_fork_unprivileged();
+}
+
+static void fork_child_privileged(void)
+{
+	uint32_t i;
+
+	owner_pid_privileged = getpid();
+	priv_rpc_conn_after_fork = true;
+
+	for (i = 0; i < priv_rpc_conn_num; ++i) {
+		if (priv_rpc_conn[i].fd >= 0)
+			close(priv_rpc_conn[i].fd);
+		priv_rpc_conn[i].fd = -1;
+		priv_rpc_conn[i].last_used.tv_sec = 0;
+		priv_rpc_conn[i].last_used.tv_nsec = 0;
+		priv_rpc_conn[i].service.invoke = esdm_client_invoke_after_fork;
+		priv_rpc_conn[i].service.destroy = esdm_client_destroy_after_fork;
+		atomic_set(&priv_rpc_conn[i].state, esdm_rpcc_in_termination);
 	}
 }
 
@@ -945,13 +1225,13 @@ static void register_fork_handler_unprivileged(void)
 static void register_fork_handler_privileged(void)
 {
 	/* handlers stay registered after fork, only register once */
+	pthread_once(&rpc_fork_handlers_once, register_rpc_fork_handlers_once);
 	if (owner_pid_privileged == -1) {
-		pthread_atfork(NULL, NULL, &register_fork_handler_privileged);
-	}
-
-	/* also works in the initial call */
-	if (getpid() != owner_pid_privileged) {
 		owner_pid_privileged = getpid();
 		cleanup_after_fork_privileged();
+		return;
 	}
+
+	if (priv_rpc_conn_after_fork)
+		cleanup_after_fork_privileged();
 }
