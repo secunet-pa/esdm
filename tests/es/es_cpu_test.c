@@ -23,6 +23,7 @@
 
 #include "esdm_config.h"
 #include "esdm_es_aux.h"
+#include "esdm_es_cpu.h"
 #include "esdm_es_mgr.h"
 
 static int es_cpu_getstate(void)
@@ -85,6 +86,46 @@ static int es_cpu_getdata(uint32_t expected_ent_level)
 
 	return 0;
 }
+
+#ifdef ESDM_TESTMODE
+static bool es_cpu_getdata_fail(unsigned long *buf)
+{
+	(void)buf;
+	return false;
+}
+
+static int es_cpu_getdata_failure_preserves_entropy_rate(uint32_t expected_ent_level)
+{
+	struct entropy_es eb_es;
+	uint32_t ent_rate;
+	int ret = 0;
+
+	esdm_config_es_cpu_entropy_rate_set(expected_ent_level);
+	esdm_cpu_test_set_get_cb(es_cpu_getdata_fail);
+
+	memset(&eb_es, 0, sizeof(eb_es));
+	esdm_es[esdm_ext_es_cpu]->get_ent(&eb_es, ESDM_DRNG_INIT_SEED_SIZE_BITS,
+					  true);
+	ent_rate = esdm_config_es_cpu_entropy_rate();
+	if (eb_es.e_bits != 0) {
+		printf("ES CPU - fail: transient gather failure returned %u bits\n",
+		       eb_es.e_bits);
+		ret = 1;
+		goto out;
+	}
+	if (ent_rate != expected_ent_level) {
+		printf("ES CPU - fail: transient gather failure changed entropy rate from %u to %u\n",
+		       expected_ent_level, ent_rate);
+		ret = 1;
+		goto out;
+	}
+	printf("ES CPU - pass: transient gather failure preserved entropy rate\n");
+
+out:
+	esdm_cpu_test_set_get_cb(NULL);
+	return ret;
+}
+#endif
 
 static int es_cpu_poolsize(uint32_t expected_ent_level)
 {
@@ -187,6 +228,10 @@ int main(int argc, char *argv[])
 	}
 
 	ret += es_cpu_getstate();
+
+#ifdef ESDM_TESTMODE
+	ret += es_cpu_getdata_failure_preserves_entropy_rate(8);
+#endif
 
 	return ret;
 }

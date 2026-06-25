@@ -27,6 +27,11 @@
 
 extern struct esdm_es_cb esdm_es_cpu;
 
+#ifdef ESDM_TESTMODE
+typedef bool (*esdm_cpu_es_get_cb_t)(unsigned long *buf);
+void esdm_cpu_test_set_get_cb(esdm_cpu_es_get_cb_t cb);
+#endif
+
 #endif /* ESDM_ES_CPU */
 
 #endif /* _ESDM_ES_CPU_H */
