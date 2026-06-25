@@ -46,6 +46,7 @@ void esdm_test_seed_entropy(uint32_t ent)
 /******************************************************************************/
 
 static int disable_fallback = 0;
+static int pthread_create_fail_next = 0;
 
 void esdm_test_disable_fallback(int disable)
 {
@@ -58,6 +59,24 @@ int esdm_test_fallback_fd(int fd)
 		return fd;
 
 	return -1;
+}
+
+void esdm_test_fail_next_pthread_create(int err)
+{
+	pthread_create_fail_next = err;
+}
+
+int esdm_test_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+			     void *(*start_routine)(void *), void *arg)
+{
+	int ret = pthread_create_fail_next;
+
+	if (ret) {
+		pthread_create_fail_next = 0;
+		return ret;
+	}
+
+	return pthread_create(thread, attr, start_routine, arg);
 }
 
 /******************************************************************************/
