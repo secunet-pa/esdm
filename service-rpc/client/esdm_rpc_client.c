@@ -348,7 +348,7 @@ esdm_rpc_client_read_handler(esdm_rpc_client_connection_t *rpc_conn,
 		(1 << ESDM_CLIENT_RX_TX_TIMEOUT_EXPONENT) / 1000000;
 	struct esdm_rpc_proto_sc *received_data;
 	struct esdm_rpc_proto_sc_header *header = NULL;
-	ssize_t received;
+	ssize_t received = 0;
 	unsigned int retries = 0;
 	int ret = 0;
 	int pret;
@@ -485,8 +485,12 @@ esdm_rpc_client_read_handler(esdm_rpc_client_connection_t *rpc_conn,
 	}
 
 out:
-	if (received > 0) {
-		memset_secure(rpc_conn->buf, 0, (size_t)received);
+	{
+		size_t zeroize_len = esdm_rpc_client_zeroize_len(
+			received, sizeof(rpc_conn->buf));
+
+		if (zeroize_len)
+			memset_secure(rpc_conn->buf, 0, zeroize_len);
 	}
 	return ret;
 }
