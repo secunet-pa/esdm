@@ -506,7 +506,6 @@ static void esdm_es_pkcs11_es_state(char *buf, size_t buflen)
 	entropy_rate = esdm_es_pkcs11_entropylevel_locked(256);
 	if (pkcs11_slot && pkcs11_slot->token && pkcs11_slot->token->label)
 		token_label = pkcs11_slot->token->label;
-	mutex_reader_unlock(&pkcs11_mutex);
 
 	snprintf(buf, buflen,
 		 " Available entropy: %u\n"
@@ -515,6 +514,7 @@ static void esdm_es_pkcs11_es_state(char *buf, size_t buflen)
 		 " Token: %s\n",
 		 poolsize, entropy_rate,
 		 module_path[0] != '\0' ? module_path : "(unset)", token_label);
+	mutex_reader_unlock(&pkcs11_mutex);
 }
 
 static bool esdm_es_pkcs11_active(void)
