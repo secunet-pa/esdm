@@ -51,6 +51,12 @@ static DEFINE_PER_CPU(u64, esdm_irq_last_timestamp) = 0;
 static DEFINE_PER_CPU(u32, esdm_irq_array_rp) = 0;
 /* ring buffer write ptr */
 static DEFINE_PER_CPU(u32, esdm_irq_array_wp) = 0;
+/*
+ * Per-CPU ring buffers are single-producer / single-consumer. Producers store
+ * the timestamp sample first and publish esdm_irq_array_wp with
+ * smp_store_release(); consumers must use smp_load_acquire() on that write
+ * index before crediting or consuming the corresponding samples.
+ */
 /* two seed buffers, in case wp < rp, one if wp > rp */
 static DEFINE_PER_CPU(struct drbg_string, esdm_irq_seed_data_0);
 static DEFINE_PER_CPU(struct drbg_string, esdm_irq_seed_data_1);
@@ -126,7 +132,7 @@ static u32 esdm_irq_avail_entropy(u32 __unused)
 
 	for_each_online_cpu (cpu) {
 		r_pos = READ_ONCE(*per_cpu_ptr(&esdm_irq_array_rp, cpu));
-		w_pos = READ_ONCE(*per_cpu_ptr(&esdm_irq_array_wp, cpu));
+		w_pos = smp_load_acquire(per_cpu_ptr(&esdm_irq_array_wp, cpu));
 
 		events += (w_pos >= r_pos) ?
 				  w_pos - r_pos :
@@ -184,7 +190,7 @@ static bool esdm_irq_pool_extract_block(uint8_t *block, size_t partial_len,
 		if (collected_events >= requested_events)
 			break;
 
-		w_pos = READ_ONCE(*per_cpu_ptr(&esdm_irq_array_wp, cpu));
+		w_pos = smp_load_acquire(per_cpu_ptr(&esdm_irq_array_wp, cpu));
 		r_pos = smp_load_acquire(per_cpu_ptr(&esdm_irq_array_rp, cpu));
 
 		found_events = (w_pos >= r_pos) ?
