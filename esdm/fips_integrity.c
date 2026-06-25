@@ -26,9 +26,12 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <ctype.h>
+#include <limits.h>
+#include <dlfcn.h>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -42,6 +45,7 @@
 
 static const char fipscheck_hmackey[] = "orboDeJITITejsirpADONivirpUkvarP";
 #define FIPS_INTEGRITY_LOGGER_PREFIX "FIPS Integrity POST: "
+static const int fips_module_anchor;
 
 /*
  * GCC v8.1.0 introduced -Wstringop-truncation but it is not smart enough to
@@ -111,33 +115,81 @@ static int check_filetype(int fd, struct stat *sb)
 	if (ret)
 		return -errno;
 
-	/* Do not return an error in case we cannot validate the data. */
-	if ((sb->st_mode & S_IFMT) != S_IFREG &&
-	    (sb->st_mode & S_IFMT) != S_IFLNK) {
+	if ((sb->st_mode & S_IFMT) != S_IFREG)
 		return -EINVAL;
-	}
 
 	return 0;
 }
 
-static int mmap_file(const char *filename, uint8_t **memory, size_t *size)
+static int get_loaded_module_identity(dev_t *dev, ino_t *ino)
 {
+#ifdef __linux__
+	FILE *maps = NULL;
+	unsigned long start, end, offset, inode;
+	unsigned int major, minor;
+	unsigned long anchor = (unsigned long)(uintptr_t)&fips_module_anchor;
+	char line[512];
+	int ret = -ENOENT;
+
+	maps = fopen("/proc/self/maps", "r");
+	if (!maps)
+		return -errno;
+
+	while (fgets(line, sizeof(line), maps)) {
+		if (sscanf(line, "%lx-%lx %*4s %lx %x:%x %lu", &start, &end,
+			   &offset, &major, &minor, &inode) != 6)
+			continue;
+		if (anchor < start || anchor >= end)
+			continue;
+
+		*dev = makedev(major, minor);
+		*ino = (ino_t)inode;
+		ret = 0;
+		break;
+	}
+
+	fclose(maps);
+	return ret;
+#else
+	(void)dev;
+	(void)ino;
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int mmap_file(const char *filename, uint8_t **memory, size_t *size,
+		     int verify_loaded_module)
+{
+	dev_t loaded_dev = 0;
+	ino_t loaded_ino = 0;
 	int fd = -1;
 	int ret = 0;
 	struct stat sb;
 
-	fd = open(filename, O_RDONLY | O_CLOEXEC);
+	fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0) {
 		fprintf(stderr,
 			FIPS_INTEGRITY_LOGGER_PREFIX
-			"Cannot open file %s: %s\n",
-			filename, strerror(errno));
+			"Cannot open module file: %s\n",
+			strerror(errno));
 		return -EIO;
 	}
 
 	ret = check_filetype(fd, &sb);
 	if (ret)
 		goto out;
+
+	if (verify_loaded_module) {
+		ret = get_loaded_module_identity(&loaded_dev, &loaded_ino);
+		if (ret)
+			goto out;
+		if (sb.st_dev != loaded_dev || sb.st_ino != loaded_ino) {
+			fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
+				"Loaded module identity mismatch\n");
+			ret = -EFAULT;
+			goto out;
+		}
+	}
 
 	*memory = NULL;
 	*size = (size_t)sb.st_size;
@@ -158,14 +210,37 @@ out:
 	return ret;
 }
 
-static int process_checkfile(const char *checkfile, const char *targetfile)
+static FILE *fopen_checkfile(const char *filename)
+{
+	FILE *file = NULL;
+	struct stat sb;
+	int fd;
+
+	fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return NULL;
+
+	if (fstat(fd, &sb) || (sb.st_mode & S_IFMT) != S_IFREG) {
+		close(fd);
+		errno = EINVAL;
+		return NULL;
+	}
+
+	file = fdopen(fd, "r");
+	if (!file)
+		close(fd);
+
+	return file;
+}
+
+static int process_checkfile(const char *checkfile, const char *targetfile,
+			     int verify_loaded_module)
 {
 	LC_HMAC_CTX_ON_STACK(hmac_ctx, lc_sha256);
 	FILE *file = NULL;
 	int ret = 0, checked_any = 0;
 	size_t size = 0;
 	uint8_t *memblock = NULL;
-	int create_checkfile = 0;
 
 	/*
 	 * A file can have up to 4096 characters, so a complete line has at most
@@ -174,60 +249,18 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 	 */
 	char buf[(4096 + 128 + 2 + 1)];
 
-	file = strcmp(checkfile, "-") ? fopen(checkfile, "r") : stdin;
+	file = strcmp(checkfile, "-") ? fopen_checkfile(checkfile) : stdin;
 	if (!file) {
 		fprintf(stderr,
 			FIPS_INTEGRITY_LOGGER_PREFIX
-			"Cannot open file %s, creating it\n",
-			checkfile);
-		create_checkfile = 1;
-
-		file = fopen(checkfile, "w");
-		if (!file) {
-			ret = -errno;
-			fprintf(stderr,
-				FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot create file %s\n",
-				checkfile);
-			goto out;
-		}
+			"Cannot open HMAC control file\n");
+		ret = -EACCES;
+		goto out;
 	}
 
-	ret = mmap_file(targetfile, &memblock, &size);
+	ret = mmap_file(targetfile, &memblock, &size, verify_loaded_module);
 	if (ret)
 		goto out;
-
-	if (create_checkfile) {
-		char *hexhash = NULL;
-		size_t hexhashlen = 0;
-		uint8_t calculated[LC_SHA_MAX_SIZE_DIGEST];
-		size_t written;
-
-		lc_hmac_init(hmac_ctx, (uint8_t *)fipscheck_hmackey,
-			     sizeof(fipscheck_hmackey) - 1);
-		lc_hmac_update(hmac_ctx, memblock, size);
-		lc_hmac_final(hmac_ctx, calculated);
-
-		ret = bin2hex_alloc(calculated, lc_hmac_macsize(hmac_ctx),
-				    &hexhash, &hexhashlen);
-		lc_hmac_zero(hmac_ctx);
-		if (ret)
-			goto out;
-
-		written = fwrite(hexhash, 1, hexhashlen, file);
-		free(hexhash);
-		fwrite("\n", 1, 1, file);
-
-		if (written != hexhashlen) {
-			fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
-				"Failed to write hash to HMAC control file\n");
-			ret = -EFAULT;
-			goto out;
-		}
-
-		ret = 0;
-		goto out;
-	}
 
 	while (fgets(buf, sizeof(buf), file)) {
 		char *hexhash = NULL; // parsed hex value of hash
@@ -303,14 +336,67 @@ out:
 	return ret;
 }
 
+static int canonicalize_path(const char *pathname, char *selfname,
+				  size_t selfname_size)
+{
+	char *resolved = NULL;
+	size_t resolved_size;
+
+	resolved = realpath(pathname, NULL);
+	if (!resolved) {
+		fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
+			"Cannot canonicalize module filename: %s\n",
+			strerror(errno));
+		return -EFAULT;
+	}
+
+	resolved_size = strlen(resolved);
+	if (resolved_size >= selfname_size) {
+		fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
+			"Canonicalized filename too long\n");
+		free(resolved);
+		return -ENAMETOOLONG;
+	}
+
+	memcpy(selfname, resolved, resolved_size + 1);
+	free(resolved);
+	return 0;
+}
+
+static int fips_get_module_filename(char *selfname, size_t selfname_size)
+{
+	Dl_info info;
+	size_t modulename_size;
+
+	memset(&info, 0, sizeof(info));
+
+	if (!dladdr((const void *)&fips_module_anchor, &info) || !info.dli_fname ||
+	    !info.dli_fname[0]) {
+		fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
+			"Cannot obtain module filename\n");
+		return -EFAULT;
+	}
+
+	modulename_size = strlen(info.dli_fname);
+	if (modulename_size >= selfname_size) {
+		fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
+			"Module filename too long\n");
+		return -ENAMETOOLONG;
+	}
+
+	memcpy(selfname, info.dli_fname, modulename_size + 1);
+	return 0;
+}
+
 int fips_post_integrity(const char *pathname)
 {
 	char *checkfile = NULL;
 	int ret = -EINVAL;
 #define BUFSIZE 4096
 	char selfname[BUFSIZE];
+	char realname[BUFSIZE];
 	const char *selfname_p;
-	ssize_t selfnamesize = 0;
+	int verify_loaded_module = 0;
 
 	if (!esdm_config_fips_enabled()) {
 		ret = 0;
@@ -320,46 +406,24 @@ int fips_post_integrity(const char *pathname)
 	if (pathname) {
 		selfname_p = pathname;
 	} else {
-		/* Integrity check of our application. */
+		/* Integrity check of the containing module image. */
 		memset(selfname, 0, sizeof(selfname));
 
-		/*
-		* Some OS-specific interfaces:
-		* Mac OS X: _NSGetExecutablePath() (man 3 dyld)
-		* Linux: readlink /proc/self/exe
-		* Solaris: getexecname()
-		* FreeBSD: sysctl CTL_KERN KERN_PROC KERN_PROC_PATHNAME -1
-		* FreeBSD if it has procfs: readlink /proc/curproc/file
-		* (FreeBSD doesn't have procfs by default)
-		* NetBSD: readlink /proc/curproc/exe
-		* DragonFly BSD: readlink /proc/curproc/file
-		* Windows: GetModuleFileName() with hModule = NULL
-		*/
-
-#ifdef __linux__
-		selfnamesize =
-			readlink("/proc/self/exe", selfname, BUFSIZE - 1);
-#elif __APPLE__
-		selfnamesize = BUFSIZE - 1;
-		if (_NSGetExecutablePath(selfname, (uint32_t *)&selfnamesize)) {
-			fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
-				"Buffer for executable too small\n");
-			ret = -ENAMETOOLONG;
+		ret = fips_get_module_filename(selfname, sizeof(selfname));
+		if (ret)
 			goto out;
-		}
-#else
-		selfnamesize = -1;
-#endif
-
-		if (selfnamesize >= BUFSIZE || selfnamesize < 0) {
-			fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot obtain my filename\n");
-			ret = -EFAULT;
-			goto out;
-		}
 
 		selfname_p = selfname;
+#ifdef __linux__
+		verify_loaded_module = 1;
+#endif
 	}
+
+	memset(realname, 0, sizeof(realname));
+	ret = canonicalize_path(selfname_p, realname, sizeof(realname));
+	if (ret)
+		goto out;
+	selfname_p = realname;
 
 	checkfile = get_hmac_file(selfname_p);
 	if (!checkfile) {
@@ -367,7 +431,7 @@ int fips_post_integrity(const char *pathname)
 		goto out;
 	}
 
-	ret = process_checkfile(checkfile, selfname_p);
+	ret = process_checkfile(checkfile, selfname_p, verify_loaded_module);
 
 out:
 	if (checkfile)
