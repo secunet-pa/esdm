@@ -21,6 +21,7 @@
 #include <stdlib.h>
 
 #include "esdm.h"
+#include "esdm_es_aux.h"
 #include "esdm_rpc_protocol.h"
 #include "esdm_rpc_server.h"
 #include "esdm_rpc_service.h"
@@ -30,6 +31,14 @@
 #include "memset_secure.h"
 #include "threading_support.h"
 #include "unpriv_access.pb-c.h"
+
+static bool esdm_rpc_get_seed_sufficient_entropy(const uint64_t *rndval,
+					 unsigned int flags)
+{
+	return rndval[1] >=
+	       esdm_get_seed_entropy_osr(
+		       !(flags & ESDM_GET_SEED_FULLY_SEEDED), false);
+}
 
 void esdm_rpc_get_seed(UnprivAccess_Service *service,
 		       const GetSeedRequest *request,
@@ -50,17 +59,17 @@ void esdm_rpc_get_seed(UnprivAccess_Service *service,
 				      request->flags | ESDM_GET_SEED_NONBLOCK);
 
 		if (response.ret >= 0) {
-			size_t resp_len;
+			if (!esdm_rpc_get_seed_sufficient_entropy(rndval,
+							  request->flags)) {
+				response.ret = -EAGAIN;
+			} else {
+				size_t resp_len = min_size((size_t)response.ret,
+							   request->len);
 
-			/* Guard against buffer overread and overflow */
-			if (rndval[0] > sizeof(rndval) - sizeof(uint64_t))
-				resp_len = sizeof(rndval);
-			else
-				resp_len = (size_t)rndval[0] + sizeof(uint64_t);
-
-			esdm_test_shm_status_add_rpc_server_written(rndval[0]);
-			response.randval.data = (uint8_t *)rndval;
-			response.randval.len = resp_len;
+				esdm_test_shm_status_add_rpc_server_written(rndval[0]);
+				response.randval.data = (uint8_t *)rndval;
+				response.randval.len = resp_len;
+			}
 		} else if (response.ret == -EMSGSIZE) {
 			response.randval.data = (uint8_t *)rndval;
 			response.randval.len = sizeof(uint64_t);

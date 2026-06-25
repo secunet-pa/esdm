@@ -42,6 +42,7 @@
 #include "esdm_node.h"
 #include "esdm_openssl.h"
 #include "helper.h"
+#include "memset_secure.h"
 #include "queue.h"
 #include "ret_checkers.h"
 #include "visibility.h"
@@ -1015,6 +1016,12 @@ static int esdm_drng_sleep_while_nonoperational(unsigned int nonblock)
 	return 0;
 }
 
+static uint32_t esdm_get_seed_requested_bits(enum esdm_get_seed_flags flags)
+{
+	return esdm_get_seed_entropy_osr(
+		!(flags & ESDM_GET_SEED_FULLY_SEEDED), false);
+}
+
 DSO_PUBLIC
 ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 		      enum esdm_get_seed_flags flags)
@@ -1023,6 +1030,8 @@ ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 	struct entropy_buf *eb = (struct entropy_buf *)(buf + 2);
 	uint64_t buflen = sizeof(struct entropy_buf) + 2 * sizeof(uint64_t);
 	uint64_t collected_bits = 0;
+	uint32_t requested_bits = esdm_get_seed_requested_bits(flags);
+	struct timespec timeout;
 	int ret = 0;
 
 	/* Ensure buffer is aligned as required */
@@ -1045,6 +1054,15 @@ ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 	CKINT(esdm_drng_sleep_while_not_all_nodes_seeded(
 		flags & ESDM_GET_SEED_NONBLOCK));
 
+	if (!(flags & ESDM_GET_SEED_NONBLOCK)) {
+		ret = clock_gettime(CLOCK_MONOTONIC, &timeout);
+		if (ret) {
+			ret = -errno;
+			goto out;
+		}
+		timeout.tv_sec += (time_t)esdm_get_reseed_max_time();
+	}
+
 	/* Try to get the pool lock and sleep on it to get it. */
 	esdm_pool_lock();
 
@@ -1061,15 +1079,11 @@ ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 	 * esdm_init_ops.
 	 */
 	for (;;) {
-		esdm_fill_seed_buffer(
-			eb,
-			esdm_get_seed_entropy_osr(
-				!(flags & ESDM_GET_SEED_FULLY_SEEDED), false),
-			false);
+		esdm_fill_seed_buffer(eb, requested_bits, false);
 		collected_bits = esdm_entropy_rate_eb(eb);
 
-		/* Break the collection loop if we got entropy, ... */
-		if (collected_bits ||
+		/* Break the collection loop once the requested entropy is met, ... */
+		if (collected_bits >= requested_bits ||
 		    /* ... a DRNG becomes unseeded, give DRNG precedence, ... */
 		    !esdm_pool_all_nodes_seeded_get() ||
 		    /* ... when the DRNG manager terminates, or ... */
@@ -1077,6 +1091,12 @@ ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 		    /* ... if the caller does not want a blocking behavior. */
 		    (flags & ESDM_GET_SEED_NONBLOCK))
 			break;
+
+		if (!(flags & ESDM_GET_SEED_NONBLOCK) &&
+		    esdm_time_after_now(&timeout)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
 
 		/*
 		 * Release pool lock while sleeping to avoid starving DRNG
@@ -1088,6 +1108,14 @@ ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 	}
 
 	esdm_pool_unlock();
+
+	if (collected_bits < requested_bits) {
+		memset_secure(buf, 0, buflen);
+		buflen = 0;
+		if (!ret)
+			ret = (flags & ESDM_GET_SEED_NONBLOCK) ? -EAGAIN : -ETIMEDOUT;
+		goto out;
+	}
 
 	/* Write collected entropy size into second word */
 	buf[1] = collected_bits;

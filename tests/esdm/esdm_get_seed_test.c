@@ -165,6 +165,32 @@ int main(int argc, char *argv[])
 		       buf[0], buf[1]);
 	}
 
+	esdm_config_es_cpu_entropy_rate_set(0);
+	esdm_config_es_tpm2_entropy_rate_set(0);
+	esdm_config_es_jent_entropy_rate_set(0);
+	esdm_config_es_krng_entropy_rate_set(0);
+	esdm_config_es_hwrand_entropy_rate_set(0);
+	esdm_config_es_irq_entropy_rate_set(0);
+	esdm_config_es_sched_entropy_rate_set(0);
+	esdm_config_es_pkcs11_entropy_rate_set(0);
+	esdm_config_es_jent_kernel_entropy_rate_set(0);
+
+	memset(buf, 0xa5, sizeof(buf));
+	rc = esdm_get_seed(buf, sizeof(buf), ESDM_GET_SEED_NONBLOCK);
+	if (rc != -EAGAIN) {
+		printf("esdm_get_seed returned %zd instead of -EAGAIN without sufficient entropy\n",
+		       rc);
+		ret = 1;
+		goto out;
+	}
+	for (cpu = 0; cpu < (sizeof(buf) / sizeof(buf[0])); cpu++) {
+		if (buf[cpu] != 0) {
+			printf("esdm_get_seed left seed data in the buffer on -EAGAIN\n");
+			ret = 1;
+			goto out;
+		}
+	}
+
 out:
 	esdm_fini();
 	return ret;

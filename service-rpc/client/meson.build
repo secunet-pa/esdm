@@ -28,7 +28,7 @@ esdm_rpc_client_lib = both_libraries('esdm_rpc_client',
 	[ service_rpc_src, client_rpc_src ],
 	include_directories: include_dirs_client,
 	dependencies: [ dependencies_client ],
-	link_with: esdm_common_static_lib,
+	link_with: [ esdm_common_static_lib, esdm_lib ],
 	version: meson.project_version(),
 	soversion: version_array[0],
 	install: true
