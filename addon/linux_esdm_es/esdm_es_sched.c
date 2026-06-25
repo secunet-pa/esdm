@@ -9,6 +9,7 @@
 
 #include <asm/ptrace.h>
 #include <crypto/drbg.h>
+#include <linux/cpu.h>
 #include <linux/esdm_sched.h>
 #include <linux/module.h>
 #include <linux/random.h>
@@ -22,6 +23,7 @@
 
 static void *esdm_sched_drbg_state = NULL;
 static const char esdm_sched_drbg_domain_separation[] = "ESDM_SCH_DRBG";
+static DEFINE_MUTEX(esdm_sched_extract_lock);
 
 /*
  * Number of scheduler-based context switches to be recorded to assume that
@@ -152,6 +154,7 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 {
 	u32 found_events, collected_events = 0, collected_ent_bits,
 			  requested_events, returned_ent_bits, requested_bits;
+	u32 *new_rp = NULL;
 	LIST_HEAD(seedlist);
 	bool ok = false;
 	int ret, cpu;
@@ -177,6 +180,18 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 			requested_bits + esdm_compress_osr(),
 			esdm_sched_entropy_bits);
 	}
+
+	new_rp = kmalloc_array(nr_cpu_ids, sizeof(*new_rp), GFP_KERNEL);
+	if (!new_rp) {
+		pr_warn_ratelimited(
+			"unable to allocate temporary scheduler extraction state\n");
+		goto out;
+	}
+
+	for_each_possible_cpu(cpu)
+		new_rp[cpu] = ESDM_DATA_NUM_VALUES;
+
+	cpus_read_lock();
 
 	for_each_online_cpu (cpu) {
 		struct drbg_string *seed_string_0;
@@ -236,9 +251,8 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 			}
 		}
 
-		smp_store_release(per_cpu_ptr(&esdm_sched_array_rp, cpu),
-				  (r_pos + used_events) &
-					  ESDM_DATA_NUM_VALUES_MASK);
+		new_rp[cpu] =
+			(r_pos + used_events) & ESDM_DATA_NUM_VALUES_MASK;
 
 		pr_debug(
 			"%u scheduler-based events used from entropy array of CPU %d, %u scheduler-based events remain unused\n",
@@ -262,7 +276,7 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 	    returned_ent_bits) {
 		pr_warn("returned bits too small in scheduler-based noise source: %u\n",
 			returned_ent_bits);
-		goto out;
+		goto out_unlock_cpus;
 	}
 
 	/* insert gathered entropy as additional input, HMAC-DRBG will insert this
@@ -270,8 +284,18 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 	ret = esdm_drbg_cb->drbg_seed(esdm_sched_drbg_state, &seedlist);
 	if (ret) {
 		pr_warn("unable to seed drbg in scheduler-based noise source\n");
-		goto out;
+		goto out_unlock_cpus;
 	}
+
+	/* Keep ring entries reserved until drbg_seed consumed the seedlist. */
+	for_each_online_cpu (cpu) {
+		if (new_rp[cpu] == ESDM_DATA_NUM_VALUES)
+			continue;
+
+		smp_store_release(per_cpu_ptr(&esdm_sched_array_rp, cpu),
+				  new_rp[cpu]);
+	}
+	cpus_read_unlock();
 
 	ret = esdm_drbg_cb->drbg_generate(
 		esdm_sched_drbg_state, block, partial_len,
@@ -284,8 +308,12 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 		*returned_bits = min(requested_bits, 8 * partial_len);
 		ok = true;
 	}
+	goto out;
 
+out_unlock_cpus:
+	cpus_read_unlock();
 out:
+	kfree(new_rp);
 	return ok;
 }
 
@@ -340,6 +368,8 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 		return;
 	}
 
+	mutex_lock(&esdm_sched_extract_lock);
+
 	done = 0;
 	while (done < requested_bits) {
 		u32 bits_returned;
@@ -351,13 +381,14 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 			pr_warn("DRBG block extract failed, bits returned: %u!\n",
 				bits_returned);
 			memzero_explicit(eb->e, sizeof(eb->e));
-			goto out;
+			goto out_unlock;
 		}
 		done += esdm_security_strength;
 	}
 	eb->e_bits = requested_bits;
 
-out:
+out_unlock:
+	mutex_unlock(&esdm_sched_extract_lock);
 	return;
 }
 
