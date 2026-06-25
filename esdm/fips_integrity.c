@@ -158,14 +158,79 @@ out:
 	return ret;
 }
 
+static int open_checkfile(const char *checkfile, FILE **file)
+{
+	int fd;
+	int ret;
+	struct stat sb;
+	struct stat pre_sb;
+	int flags = O_RDONLY | O_CLOEXEC;
+	uid_t trusted_uid = geteuid();
+
+	if (!strcmp(checkfile, "-")) {
+		*file = stdin;
+		return 0;
+	}
+
+	ret = lstat(checkfile, &pre_sb);
+	if (ret)
+		return -errno;
+	if (S_ISLNK(pre_sb.st_mode))
+		return -ELOOP;
+
+#ifdef O_NOFOLLOW
+	flags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+	flags |= O_NONBLOCK;
+#endif
+
+	fd = open(checkfile, flags);
+	if (fd < 0)
+		return -errno;
+
+	ret = fstat(fd, &sb);
+	if (ret) {
+		ret = -errno;
+		goto out;
+	}
+
+	if (pre_sb.st_dev != sb.st_dev || pre_sb.st_ino != sb.st_ino) {
+		ret = -ELOOP;
+		goto out;
+	}
+
+	if (!S_ISREG(sb.st_mode)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if ((sb.st_uid != 0 && sb.st_uid != trusted_uid) ||
+	    (sb.st_mode & (S_IWGRP | S_IWOTH)) || sb.st_nlink != 1) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	*file = fdopen(fd, "r");
+	if (!*file) {
+		ret = -errno;
+		goto out;
+	}
+
+	return 0;
+
+out:
+	close(fd);
+	return ret;
+}
+
 static int process_checkfile(const char *checkfile, const char *targetfile)
 {
 	LC_HMAC_CTX_ON_STACK(hmac_ctx, lc_sha256);
 	FILE *file = NULL;
-	int ret = 0, checked_any = 0;
+	int ret = 0, checked_any = 0, close_file = 0;
 	size_t size = 0;
 	uint8_t *memblock = NULL;
-	int create_checkfile = 0;
 
 	/*
 	 * A file can have up to 4096 characters, so a complete line has at most
@@ -174,60 +239,19 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 	 */
 	char buf[(4096 + 128 + 2 + 1)];
 
-	file = strcmp(checkfile, "-") ? fopen(checkfile, "r") : stdin;
-	if (!file) {
+	ret = open_checkfile(checkfile, &file);
+	if (ret) {
 		fprintf(stderr,
 			FIPS_INTEGRITY_LOGGER_PREFIX
-			"Cannot open file %s, creating it\n",
-			checkfile);
-		create_checkfile = 1;
-
-		file = fopen(checkfile, "w");
-		if (!file) {
-			ret = -errno;
-			fprintf(stderr,
-				FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot create file %s\n",
-				checkfile);
-			goto out;
-		}
+			"Cannot open file %s: %s\n",
+			checkfile, strerror(-ret));
+		goto out;
 	}
+	close_file = (file != stdin);
 
 	ret = mmap_file(targetfile, &memblock, &size);
 	if (ret)
 		goto out;
-
-	if (create_checkfile) {
-		char *hexhash = NULL;
-		size_t hexhashlen = 0;
-		uint8_t calculated[LC_SHA_MAX_SIZE_DIGEST];
-		size_t written;
-
-		lc_hmac_init(hmac_ctx, (uint8_t *)fipscheck_hmackey,
-			     sizeof(fipscheck_hmackey) - 1);
-		lc_hmac_update(hmac_ctx, memblock, size);
-		lc_hmac_final(hmac_ctx, calculated);
-
-		ret = bin2hex_alloc(calculated, lc_hmac_macsize(hmac_ctx),
-				    &hexhash, &hexhashlen);
-		lc_hmac_zero(hmac_ctx);
-		if (ret)
-			goto out;
-
-		written = fwrite(hexhash, 1, hexhashlen, file);
-		free(hexhash);
-		fwrite("\n", 1, 1, file);
-
-		if (written != hexhashlen) {
-			fprintf(stderr, FIPS_INTEGRITY_LOGGER_PREFIX
-				"Failed to write hash to HMAC control file\n");
-			ret = -EFAULT;
-			goto out;
-		}
-
-		ret = 0;
-		goto out;
-	}
 
 	while (fgets(buf, sizeof(buf), file)) {
 		char *hexhash = NULL; // parsed hex value of hash
@@ -295,7 +319,7 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 
 out:
 	lc_hmac_zero(hmac_ctx);
-	if (file)
+	if (close_file && file)
 		fclose(file);
 	if (memblock)
 		munmap(memblock, size);

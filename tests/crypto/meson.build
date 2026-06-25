@@ -36,6 +36,17 @@ test('SHA512', sha512_tester)
 test('HMAC SHA256', hmac_sha2_256_tester)
 test('HMAC SHA512', hmac_sha2_512_tester)
 
+if get_option('fips140')
+	fips_integrity_tester = executable(
+			'fips_integrity_tester',
+			[ 'fips_integrity_tester.c' ],
+			dependencies: dependencies_server,
+			include_directories: include_dirs_server,
+			link_with: esdm_static_lib,
+		)
+	test('FIPS integrity verification', fips_integrity_tester)
+endif
+
 if get_option('drng_hash_drbg').enabled()
 	hash_drbg_tester = executable(
 			'hash_drbg_tester',
