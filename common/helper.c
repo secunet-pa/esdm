@@ -27,9 +27,15 @@
 #endif
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/ipc.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "math_helper.h"
@@ -140,4 +146,301 @@ void may_enable_memory_debugging()
 	fprintf(stderr,
 		"WARNING: Memory debugging enabled. Don't use in production.\n");
 #endif
+}
+
+#define ESDM_IPC_DIR_MODE (S_IRUSR | S_IWUSR | S_IXUSR)
+#define ESDM_IPC_FILE_MODE (S_IRUSR | S_IWUSR)
+
+#ifdef ESDM_TESTMODE
+#define ESDM_IPC_KEYFILE "esdm-testmode.ipc"
+#define ESDM_SEM_RANDOM_BASE "esdm-random-shm-status-semaphore-testmode"
+#define ESDM_SEM_URANDOM_BASE "esdm-urandom-shm-status-semaphore-testmode"
+#define ESDM_SEM_NEED_ENTROPY_BASE                                            \
+	"esdm-need-entropy-level-semaphore-testmode"
+#else
+#define ESDM_IPC_KEYFILE "esdm.ipc"
+#define ESDM_SEM_RANDOM_BASE "esdm-random-shm-status-semaphore"
+#define ESDM_SEM_URANDOM_BASE "esdm-urandom-shm-status-semaphore"
+#define ESDM_SEM_NEED_ENTROPY_BASE "esdm-need-entropy-level-semaphore"
+#endif
+
+static int esdm_ipc_dir(char *path, size_t pathlen)
+{
+	char pwbuf[4096];
+	struct passwd pwd;
+	struct passwd *pwd_res = NULL;
+	const char *xdg_runtime_dir = getenv("XDG_RUNTIME_DIR");
+	const char *home_dir = getenv("HOME");
+	uid_t euid = geteuid();
+	int ret;
+
+	if (!euid) {
+		ret = snprintf(path, pathlen, "/run/esdm");
+	} else if (xdg_runtime_dir && xdg_runtime_dir[0] == '/') {
+		ret = snprintf(path, pathlen, "%s/esdm", xdg_runtime_dir);
+	} else if (home_dir && home_dir[0] == '/') {
+		ret = snprintf(path, pathlen, "%s/.esdm", home_dir);
+	} else if (!getpwuid_r(euid, &pwd, pwbuf, sizeof(pwbuf), &pwd_res) &&
+		   pwd_res && pwd.pw_dir && pwd.pw_dir[0] == '/') {
+		ret = snprintf(path, pathlen, "%s/.esdm", pwd.pw_dir);
+	} else {
+		return -ENOENT;
+	}
+
+	if (ret < 0 || (size_t)ret >= pathlen)
+		return -ENAMETOOLONG;
+
+	return 0;
+}
+
+static int esdm_ipc_open_dir(const char *path)
+{
+	struct stat statbuf;
+	uid_t euid = geteuid();
+	int dirfd;
+
+	if (mkdir(path, ESDM_IPC_DIR_MODE) < 0 && errno != EEXIST)
+		return -errno;
+
+	dirfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (dirfd < 0)
+		return -errno;
+
+	if (fstat(dirfd, &statbuf) < 0) {
+		int ret = -errno;
+
+		close(dirfd);
+		return ret;
+	}
+
+	if (!S_ISDIR(statbuf.st_mode) || statbuf.st_uid != euid) {
+		close(dirfd);
+		return -EPERM;
+	}
+
+	if ((statbuf.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+		if (fchmod(dirfd, ESDM_IPC_DIR_MODE) < 0) {
+			int ret = -errno;
+
+			close(dirfd);
+			return ret;
+		}
+	}
+
+	return dirfd;
+}
+
+static int esdm_ipc_open_keyfile(char *path, size_t pathlen, struct stat *statbuf)
+{
+	int dirfd, fd, ret;
+	uid_t euid = geteuid();
+	size_t pathlen_used;
+
+	ret = esdm_ipc_dir(path, pathlen);
+	if (ret)
+		return ret;
+
+	dirfd = esdm_ipc_open_dir(path);
+	if (dirfd < 0)
+		return dirfd;
+
+	pathlen_used = strlen(path);
+	ret = snprintf(path + pathlen_used, pathlen - pathlen_used, "/%s",
+		       ESDM_IPC_KEYFILE);
+	if (ret < 0 || (size_t)ret >= pathlen - pathlen_used) {
+		close(dirfd);
+		return -ENAMETOOLONG;
+	}
+
+	fd = openat(dirfd, ESDM_IPC_KEYFILE,
+		    O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+		    ESDM_IPC_FILE_MODE);
+	if (fd < 0 && errno == EEXIST)
+		fd = openat(dirfd, ESDM_IPC_KEYFILE,
+			    O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) {
+		ret = -errno;
+		close(dirfd);
+		return ret;
+	}
+
+	if (fstat(fd, statbuf) < 0) {
+		ret = -errno;
+		close(fd);
+		close(dirfd);
+		return ret;
+	}
+
+	if (!S_ISREG(statbuf->st_mode) || statbuf->st_uid != euid) {
+		close(fd);
+		close(dirfd);
+		return -EPERM;
+	}
+
+	if ((statbuf->st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+		if (fchmod(fd, ESDM_IPC_FILE_MODE) < 0) {
+			ret = -errno;
+			close(fd);
+			close(dirfd);
+			return ret;
+		}
+	}
+
+	close(dirfd);
+	return fd;
+}
+
+static int esdm_ipc_random_token(uint32_t *token)
+{
+	int fd;
+	ssize_t ret;
+
+	fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+
+	ret = esdm_safe_read(fd, (uint8_t *)token, sizeof(*token));
+	close(fd);
+	if (ret < 0)
+		return (int)ret;
+	if ((size_t)ret != sizeof(*token))
+		return -EIO;
+
+	if (*token == 0 || *token == UINT32_MAX)
+		*token ^= 0x01010101U;
+	if (*token == 0 || *token == UINT32_MAX)
+		*token = 1;
+
+	return 0;
+}
+
+static int esdm_ipc_namespace_token(uint32_t *token)
+{
+	char path[PATH_MAX];
+	struct stat statbuf;
+	uint32_t tmp = 0;
+	int fd, ret;
+
+	fd = esdm_ipc_open_keyfile(path, sizeof(path), &statbuf);
+	if (fd < 0)
+		return fd;
+
+	if (flock(fd, LOCK_EX) < 0) {
+		ret = -errno;
+		close(fd);
+		return ret;
+	}
+
+	if (fstat(fd, &statbuf) < 0) {
+		ret = -errno;
+		goto out;
+	}
+
+	if (statbuf.st_size != (off_t)sizeof(tmp)) {
+		ret = esdm_ipc_random_token(&tmp);
+		if (ret)
+			goto out;
+
+		if (ftruncate(fd, 0) < 0) {
+			ret = -errno;
+			goto out;
+		}
+		if (lseek(fd, 0, SEEK_SET) < 0) {
+			ret = -errno;
+			goto out;
+		}
+		ret = (int)esdm_safe_write(fd, (uint8_t *)&tmp, sizeof(tmp));
+		if (ret < 0)
+			goto out;
+		if ((size_t)ret != sizeof(tmp)) {
+			ret = -EIO;
+			goto out;
+		}
+	}
+
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		ret = -errno;
+		goto out;
+	}
+	ret = (int)esdm_safe_read(fd, (uint8_t *)&tmp, sizeof(tmp));
+	if (ret < 0)
+		goto out;
+	if ((size_t)ret != sizeof(tmp)) {
+		ret = -EIO;
+		goto out;
+	}
+
+	*token = tmp;
+	ret = 0;
+
+out:
+	flock(fd, LOCK_UN);
+	close(fd);
+	return ret;
+}
+
+static const char *esdm_sem_name(const char *base, char *name, size_t namelen)
+{
+	uint32_t token;
+	int ret;
+
+	ret = esdm_ipc_namespace_token(&token);
+	if (ret) {
+		ret = snprintf(name, namelen, "/%s-%u", base,
+			       (unsigned int)geteuid());
+		if (ret < 0 || (size_t)ret >= namelen)
+			return "/esdm-ipc-name-error";
+		return name;
+	}
+
+	ret = snprintf(name, namelen, "/%s-%08x", base, token);
+	if (ret < 0 || (size_t)ret >= namelen)
+		return "/esdm-ipc-name-error";
+
+	return name;
+}
+
+key_t esdm_ftok(const char *pathname, int proj_id)
+{
+	uint32_t token;
+	uint32_t key;
+	int ret;
+
+	(void)pathname;
+
+	ret = esdm_ipc_namespace_token(&token);
+	if (ret) {
+		errno = -ret;
+		return (key_t)-1;
+	}
+
+	key = token ^ ((uint32_t)proj_id * 0x9e3779b1U);
+	if (key == 0 || key == UINT32_MAX)
+		key ^= 0x01010101U;
+	if (key == 0 || key == UINT32_MAX)
+		key = 1;
+
+	return (key_t)key;
+}
+
+const char *esdm_sem_random_name(void)
+{
+	static _Thread_local char name[NAME_MAX];
+
+	return esdm_sem_name(ESDM_SEM_RANDOM_BASE, name, sizeof(name));
+}
+
+const char *esdm_sem_urandom_name(void)
+{
+	static _Thread_local char name[NAME_MAX];
+
+	return esdm_sem_name(ESDM_SEM_URANDOM_BASE, name, sizeof(name));
+}
+
+const char *esdm_sem_need_entropy_level_name(void)
+{
+	static _Thread_local char name[NAME_MAX];
+
+	return esdm_sem_name(ESDM_SEM_NEED_ENTROPY_BASE, name,
+			     sizeof(name));
 }

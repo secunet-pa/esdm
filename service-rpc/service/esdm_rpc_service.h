@@ -44,12 +44,8 @@ extern "C" {
 
 #define ESDM_RPC_PRIV_SOCKET "/tmp/esdm-rpc-priv-testmode.socket"
 
-#define ESDM_SHM_NAME "/"
+#define ESDM_SHM_NAME "esdm-testmode-shm-status"
 #define ESDM_SHM_STATUS 0x6573646d
-
-#define ESDM_SEM_RANDOM_NAME "esdm-random-shm-status-semaphore-testmode"
-#define ESDM_SEM_URANDOM_NAME "esdm-urandom-shm-status-semaphore-testmode"
-#define ESDM_SEM_NEED_ENTROPY_LEVEL "esdm-need-entropy-level-semaphore-testmode"
 
 #else /* ESDM_TESTMODE */
 
@@ -59,12 +55,8 @@ extern "C" {
 #define ESDM_RPC_PRIV_SOCKET                                                   \
 	ESDM_SERVER_RPC_BASE_PATH_PRIVILEGED "/esdm-rpc-priv.socket"
 
-#define ESDM_SHM_NAME "/"
+#define ESDM_SHM_NAME "esdm-shm-status"
 #define ESDM_SHM_STATUS 0x6d647365
-
-#define ESDM_SEM_RANDOM_NAME "esdm-random-shm-status-semaphore"
-#define ESDM_SEM_URANDOM_NAME "esdm-urandom-shm-status-semaphore"
-#define ESDM_SEM_NEED_ENTROPY_LEVEL "esdm-need-entropy-level-semaphore"
 
 #endif /* ESDM_TESTMODE */
 
@@ -90,10 +82,14 @@ struct esdm_shm_status {
 	atomic_bool_t suspend_trigger;
 };
 
-static inline key_t esdm_ftok(const char *pathname, int proj_id)
-{
-	return ftok(pathname, proj_id);
-}
+key_t esdm_ftok(const char *pathname, int proj_id);
+const char *esdm_sem_random_name(void);
+const char *esdm_sem_urandom_name(void);
+const char *esdm_sem_need_entropy_level_name(void);
+
+#define ESDM_SEM_RANDOM_NAME esdm_sem_random_name()
+#define ESDM_SEM_URANDOM_NAME esdm_sem_urandom_name()
+#define ESDM_SEM_NEED_ENTROPY_LEVEL esdm_sem_need_entropy_level_name()
 
 /******************************************************************************
  * Service functions wrapping the ESDM library

@@ -20,12 +20,16 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/shm.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "esdm.h"
 #include "esdm_config.h"
@@ -46,11 +50,78 @@ static sem_t *esdm_semid_urandom = SEM_FAILED;
 /* Level-triggered semaphore when the ESDM needs entropy */
 static sem_t *esdm_semid_need_entropy_level = SEM_FAILED;
 
+#define ESDM_SHM_STATUS_PERMS (S_IRUSR | S_IWUSR)
+#define ESDM_SHM_STATUS_INSECURE_PERMS (S_IRWXG | S_IRWXO)
+#define ESDM_SHM_STATUS_RETRY_LIMIT 3U
+
 /*
  * in_signal_handler is set to prevent calling non-async-signal-safe
  * functions (like esdm_logger) from signal handler context.
  */
 static volatile sig_atomic_t in_signal_handler = 0;
+
+static int esdm_shm_status_validate_shm(int shmid, bool *recreate)
+{
+	struct shmid_ds statbuf;
+	uid_t euid = geteuid();
+	int errsv;
+
+	*recreate = false;
+
+	if (shmctl(shmid, IPC_STAT, &statbuf) < 0) {
+		errsv = errno;
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "Existing ESDM shared memory segment cannot be inspected: %s\n",
+			    strerror(errsv));
+		return -errsv;
+	}
+
+	if (statbuf.shm_perm.uid != euid || statbuf.shm_perm.cuid != euid) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "Existing ESDM shared memory segment has unexpected owner %u/%u\n",
+			    (unsigned int)statbuf.shm_perm.uid,
+			    (unsigned int)statbuf.shm_perm.cuid);
+		return -EPERM;
+	}
+
+	if (statbuf.shm_segsz != sizeof(struct esdm_shm_status)) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "Existing ESDM shared memory segment has unexpected size %zu\n",
+			    statbuf.shm_segsz);
+		*recreate = true;
+		return -EINVAL;
+	}
+
+	if ((statbuf.shm_perm.mode & ESDM_SHM_STATUS_INSECURE_PERMS) != 0) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "Existing ESDM shared memory segment has insecure permissions %o\n",
+			    statbuf.shm_perm.mode & 0777);
+		*recreate = true;
+		return -EPERM;
+	}
+
+	if ((statbuf.shm_perm.mode & (S_IRUSR | S_IWUSR)) !=
+	    (S_IRUSR | S_IWUSR)) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "Existing ESDM shared memory segment is missing owner permissions %o\n",
+			    statbuf.shm_perm.mode & 0777);
+		*recreate = true;
+		return -EPERM;
+	}
+
+	return 0;
+}
+
+static int esdm_shm_status_lookup_shm(key_t key)
+{
+	int shmid;
+
+	shmid = shmget(key, sizeof(struct esdm_shm_status), 0);
+	if (shmid >= 0 || errno != EINVAL)
+		return shmid;
+
+	return shmget(key, 1, 0);
+}
 
 static void _esdm_shm_status_up(sem_t *sem)
 {
@@ -270,50 +341,73 @@ static void esdm_shm_status_delete_shm(void)
 
 static int esdm_shm_status_create_shm(void)
 {
-	int errsv;
+	bool recreate = false;
+	int errsv, ret;
 	void *tmp;
 	key_t key = esdm_ftok(ESDM_SHM_NAME, ESDM_SHM_STATUS);
+	unsigned int try;
 
-	esdm_shmid = shmget(key, sizeof(struct esdm_shm_status),
-			    S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-	errsv = errno;
-
-	/* If we received EINVAL, the memory is too small, force a deletion. */
-	if (esdm_shmid < 0 && errsv == EINVAL) {
-		/* Try to get it with smallest size possible. */
-		esdm_shmid =
-			shmget(key, 1, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-		if (esdm_shmid >= 0) {
-			if (shmctl(esdm_shmid, IPC_RMID, NULL) < 0) {
-				esdm_logger(
-					LOGGER_ERR, LOGGER_C_SERVER,
-					"ESDM shared memory segment cannot be deleted: %s\n",
-					strerror(errno));
-			} else {
-				esdm_logger(
-					LOGGER_DEBUG, LOGGER_C_SERVER,
-					"ESDM shared memory segment deleted\n");
-
-				/* Create SHM with the next code block. */
-				esdm_shmid = -1;
-			}
-		}
+	if (key == (key_t)-1) {
+		errsv = errno;
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "ESDM shared memory key generation failed: %s\n",
+			    strerror(errsv));
+		return -errsv;
 	}
 
-	/* Create the SHM segment. */
-	if (esdm_shmid < 0) {
+	for (try = 0; try < ESDM_SHM_STATUS_RETRY_LIMIT; try++) {
 		esdm_shmid = shmget(key, sizeof(struct esdm_shm_status),
-				    IPC_CREAT | S_IRUSR | S_IWUSR | S_IRGRP |
-					    S_IROTH);
-		if (esdm_shmid < 0) {
-			errsv = errno;
+				    IPC_CREAT | IPC_EXCL |
+					    ESDM_SHM_STATUS_PERMS);
+		if (esdm_shmid >= 0)
+			break;
+
+		errsv = errno;
+		if (errsv != EEXIST) {
 			esdm_logger(
 				LOGGER_ERR, LOGGER_C_ANY,
 				"ESDM shared memory segment creation failed: %s\n",
 				strerror(errsv));
 			return -errsv;
 		}
+
+		esdm_shmid = esdm_shm_status_lookup_shm(key);
+		if (esdm_shmid < 0) {
+			errsv = errno;
+			if (errsv == ENOENT)
+				continue;
+
+			esdm_logger(
+				LOGGER_ERR, LOGGER_C_ANY,
+				"ESDM shared memory segment lookup failed: %s\n",
+				strerror(errsv));
+			return -errsv;
+		}
+
+		recreate = false;
+		ret = esdm_shm_status_validate_shm(esdm_shmid, &recreate);
+		if (!ret)
+			break;
+
+		if (!recreate)
+			return ret;
+
+		if (shmctl(esdm_shmid, IPC_RMID, NULL) < 0) {
+			errsv = errno;
+			esdm_logger(
+				LOGGER_ERR, LOGGER_C_SERVER,
+				"ESDM shared memory segment cannot be deleted: %s\n",
+				strerror(errsv));
+			return -errsv;
+		}
+
+		esdm_logger(LOGGER_DEBUG, LOGGER_C_SERVER,
+			    "ESDM shared memory segment deleted\n");
+		esdm_shmid = -1;
 	}
+
+	if (esdm_shmid < 0)
+		return -EAGAIN;
 
 	tmp = shmat(esdm_shmid, NULL, 0);
 	if (tmp == (void *)-1) {
