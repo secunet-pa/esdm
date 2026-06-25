@@ -39,6 +39,11 @@ void esdm_rpc_status(UnprivAccess_Service *service,
 		closure(&response, closure_data);
 		return;
 	}
+	if (!request->maxlen) {
+		response.ret = -EINVAL;
+		closure(&response, closure_data);
+		return;
+	}
 
 	size_t alloc_size = min_uint32(request->maxlen, ESDM_RPC_MAX_DATA);
 

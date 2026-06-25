@@ -18,6 +18,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 
 #include "esdm_config.h"
 #include "esdm.h"
@@ -36,7 +37,7 @@ static unsigned int esdm_nodes = 1;
 
 static inline size_t esdm_used_buf_len(char *buf, size_t buflen)
 {
-	size_t len = strlen(buf);
+	size_t len = strnlen(buf, buflen);
 
 	return min_size(len, buflen);
 }
@@ -55,7 +56,7 @@ void esdm_version(char *buf, size_t buflen)
 DSO_PUBLIC
 void esdm_status(char *buf, size_t buflen)
 {
-	struct esdm_drng *drng = esdm_drng_init_instance();
+	struct esdm_drng *drng;
 	size_t len;
 	uint32_t i;
 
@@ -64,7 +65,11 @@ void esdm_status(char *buf, size_t buflen)
 			    "Status information cannot be created\n");
 		return;
 	}
+	if (!buflen)
+		return;
 
+	drng = esdm_drng_init_instance();
+	buf[0] = '\0';
 	snprintf(buf, buflen, "ESDM %slibrary version: %s\n", TESTMODE_STR,
 		 VERSION);
 	len = esdm_used_buf_len(buf, buflen);
