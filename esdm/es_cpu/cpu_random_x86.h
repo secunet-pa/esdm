@@ -145,6 +145,11 @@ static inline bool cpu_es_x86_rdrand(unsigned long *buf)
 	return true;
 }
 
+static inline bool cpu_es_available(void)
+{
+	return rdseed_available() || rdrand_available();
+}
+
 static inline bool cpu_es_get(unsigned long *buf)
 {
 	/*

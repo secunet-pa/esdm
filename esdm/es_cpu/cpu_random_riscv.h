@@ -37,9 +37,18 @@ static inline uint32_t riscv_seed(void)
 	return data;
 }
 
+static inline bool cpu_es_available(void)
+{
+	/* No safe runtime probe is available here yet. Fail closed. */
+	return false;
+}
+
 static inline bool cpu_es_get(unsigned long *buf)
 {
 	unsigned int i = 0;
+
+	if (!cpu_es_available())
+		return false;
 
 	for (i = 0; i < sizeof(unsigned long);
 	     i += sizeof(uint32_t), buf += sizeof(uint32_t))
