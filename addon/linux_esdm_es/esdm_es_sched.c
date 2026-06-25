@@ -11,7 +11,11 @@
 #include <crypto/drbg.h>
 #include <linux/esdm_sched.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/random.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/wait.h>
 
 #include "esdm_es_mgr_cb.h"
 #include "esdm_es_sched.h"
@@ -45,15 +49,97 @@ MODULE_PARM_DESC(
 
 /* Per-CPU array holding concatenated entropy events */
 static DEFINE_PER_CPU(u64 *, esdm_sched_array);
+/* Per-CPU snapshot buffer for DRBG seeding */
+static DEFINE_PER_CPU(u64 *, esdm_sched_seed_buf);
+/* Serialize per-CPU pool updates, extraction snapshots, and resets */
+static DEFINE_PER_CPU(spinlock_t, esdm_sched_array_lock);
 /* prev. timestamp for delta calculation */
 static DEFINE_PER_CPU(u64, esdm_sched_last_timestamp) = 0;
 /* ring buffer read ptr */
 static DEFINE_PER_CPU(u32, esdm_sched_array_rp) = 0;
 /* ring buffer write ptr */
 static DEFINE_PER_CPU(u32, esdm_sched_array_wp) = 0;
-/* two seed buffers, in case wp < rp, one if wp > rp */
+/* per-CPU seed buffer descriptor */
 static DEFINE_PER_CPU(struct drbg_string, esdm_sched_seed_data_0);
-static DEFINE_PER_CPU(struct drbg_string, esdm_sched_seed_data_1);
+/* Source readiness / lifetime tracking for teardown */
+static bool esdm_sched_ready;
+static unsigned int esdm_sched_active_ops;
+static DEFINE_SPINLOCK(esdm_sched_users_lock);
+static DECLARE_WAIT_QUEUE_HEAD(esdm_sched_active_wait);
+static DEFINE_MUTEX(esdm_sched_extract_lock);
+
+static void esdm_sched_set_ready(bool ready)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&esdm_sched_users_lock, flags);
+	esdm_sched_ready = ready;
+	spin_unlock_irqrestore(&esdm_sched_users_lock, flags);
+}
+
+static bool esdm_sched_op_begin(void)
+{
+	unsigned long flags;
+	bool ok = false;
+
+	spin_lock_irqsave(&esdm_sched_users_lock, flags);
+	if (esdm_sched_ready) {
+		esdm_sched_active_ops++;
+		ok = true;
+	}
+	spin_unlock_irqrestore(&esdm_sched_users_lock, flags);
+
+	return ok;
+}
+
+static void esdm_sched_op_end(void)
+{
+	unsigned long flags;
+	bool wake = false;
+
+	spin_lock_irqsave(&esdm_sched_users_lock, flags);
+	if (WARN_ON(!esdm_sched_active_ops)) {
+		spin_unlock_irqrestore(&esdm_sched_users_lock, flags);
+		return;
+	}
+	if (!--esdm_sched_active_ops)
+		wake = true;
+	spin_unlock_irqrestore(&esdm_sched_users_lock, flags);
+
+	if (wake)
+		wake_up_all(&esdm_sched_active_wait);
+}
+
+static bool esdm_sched_ops_drained(void)
+{
+	unsigned long flags;
+	bool drained;
+
+	spin_lock_irqsave(&esdm_sched_users_lock, flags);
+	drained = !esdm_sched_active_ops;
+	spin_unlock_irqrestore(&esdm_sched_users_lock, flags);
+
+	return drained;
+}
+
+static void esdm_sched_wipe_seed_bufs(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		spinlock_t *lock = per_cpu_ptr(&esdm_sched_array_lock, cpu);
+		u64 *seed_buf;
+		unsigned long flags;
+
+		spin_lock_irqsave(lock, flags);
+		seed_buf = READ_ONCE(*per_cpu_ptr(&esdm_sched_seed_buf, cpu));
+		if (seed_buf) {
+			memzero_explicit(seed_buf,
+					 ESDM_DATA_NUM_VALUES * sizeof(u64));
+		}
+		spin_unlock_irqrestore(lock, flags);
+	}
+}
 
 void __init esdm_sched_es_init(bool highres_timer)
 {
@@ -91,8 +177,7 @@ static u32 esdm_sched_avail_pool_size(void)
 	return max_size;
 }
 
-/* Return entropy of unused scheduler events present in all per-CPU pools. */
-static u32 esdm_sched_avail_entropy(u32 __unused)
+static u32 __esdm_sched_avail_entropy(void)
 {
 	u32 events = 0;
 	u32 r_pos, w_pos;
@@ -102,7 +187,7 @@ static u32 esdm_sched_avail_entropy(u32 __unused)
 	if (!esdm_sp80090b_startup_complete_es(esdm_int_es_sched))
 		return 0;
 
-	for_each_online_cpu (cpu) {
+	for_each_possible_cpu(cpu) {
 		r_pos = READ_ONCE(*per_cpu_ptr(&esdm_sched_array_rp, cpu));
 		w_pos = READ_ONCE(*per_cpu_ptr(&esdm_sched_array_wp, cpu));
 
@@ -111,37 +196,74 @@ static u32 esdm_sched_avail_entropy(u32 __unused)
 				  ESDM_DATA_NUM_VALUES - r_pos + w_pos;
 	}
 
-	if (esdm_sp80090c_compliant()) {
+	if (esdm_sp80090c_compliant())
 		/* reading >= 256 bit will use two DRBG extractions
 		 * with ESDM_OVERSAMPLE_ES_BITS additionally used in each */
 		return esdm_reduce_by_osr(esdm_reduce_by_osr(
 			esdm_data_to_entropy(events, esdm_sched_entropy_bits)));
-	} else {
+	else
 		return esdm_data_to_entropy(events, esdm_sched_entropy_bits);
-	}
+}
+
+/* Return entropy of unused scheduler events present in all per-CPU pools. */
+static u32 esdm_sched_avail_entropy(u32 __unused)
+{
+	u32 events;
+
+	if (!esdm_sched_op_begin())
+		return 0;
+
+	events = __esdm_sched_avail_entropy();
+	esdm_sched_op_end();
+	return events;
 }
 
 /*
  * Reset all per-CPU pools - reset entropy estimator and pool data
  * also called on halt/shutdown and vmfork
  */
-static void esdm_sched_reset(void)
+static void __esdm_sched_reset(void)
 {
 	int cpu;
 
 	/* Trigger GCD calculation anew. */
 	esdm_gcd_set(0);
 
-	for_each_online_cpu (cpu) {
+	for_each_possible_cpu(cpu) {
+		spinlock_t *lock = per_cpu_ptr(&esdm_sched_array_lock, cpu);
+		u64 *sched_array, *seed_buf;
+		unsigned long flags;
+
+		spin_lock_irqsave(lock, flags);
+		sched_array = READ_ONCE(*per_cpu_ptr(&esdm_sched_array, cpu));
+		seed_buf = READ_ONCE(*per_cpu_ptr(&esdm_sched_seed_buf, cpu));
 		smp_store_release(per_cpu_ptr(&esdm_sched_array_rp, cpu), 0);
 		smp_store_release(per_cpu_ptr(&esdm_sched_array_wp, cpu), 0);
-		memzero_explicit(*per_cpu_ptr(&esdm_sched_array, cpu),
-				 ESDM_DATA_NUM_VALUES * sizeof(u64));
+		if (sched_array) {
+			memzero_explicit(sched_array,
+					 ESDM_DATA_NUM_VALUES * sizeof(u64));
+		}
+		if (seed_buf) {
+			memzero_explicit(seed_buf,
+					 ESDM_DATA_NUM_VALUES * sizeof(u64));
+		}
 		*per_cpu_ptr(&esdm_sched_last_timestamp, cpu) = 0;
+		spin_unlock_irqrestore(lock, flags);
 	}
 
 	/* keep DRBG state, as it will not output anything, until a reseed
 	 * as the counters were set to zero */
+}
+
+static void esdm_sched_reset(void)
+{
+	if (!esdm_sched_op_begin())
+		return;
+
+	mutex_lock(&esdm_sched_extract_lock);
+	__esdm_sched_reset();
+	mutex_unlock(&esdm_sched_extract_lock);
+	esdm_sched_op_end();
 }
 
 /* process events and return one DRBG output block
@@ -178,15 +300,24 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 			esdm_sched_entropy_bits);
 	}
 
-	for_each_online_cpu (cpu) {
+	for_each_possible_cpu(cpu) {
 		struct drbg_string *seed_string_0;
-		struct drbg_string *seed_string_1;
+		spinlock_t *lock = per_cpu_ptr(&esdm_sched_array_lock, cpu);
+		u64 *sched_array, *seed_buf;
 		u32 used_events = 0;
 		u32 r_pos, w_pos;
+		unsigned long flags;
 
 		if (collected_events >= requested_events)
 			break;
 
+		spin_lock_irqsave(lock, flags);
+		sched_array = READ_ONCE(*per_cpu_ptr(&esdm_sched_array, cpu));
+		seed_buf = READ_ONCE(*per_cpu_ptr(&esdm_sched_seed_buf, cpu));
+		if (!sched_array || !seed_buf) {
+			spin_unlock_irqrestore(lock, flags);
+			continue;
+		}
 		w_pos = READ_ONCE(*per_cpu_ptr(&esdm_sched_array_wp, cpu));
 		r_pos = smp_load_acquire(
 			per_cpu_ptr(&esdm_sched_array_rp, cpu));
@@ -198,47 +329,44 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 		/* Cap to maximum amount of data we can hold in array */
 		found_events = min_t(u32, found_events, ESDM_DATA_NUM_VALUES);
 
-		if (!found_events)
+		if (!found_events) {
+			spin_unlock_irqrestore(lock, flags);
 			continue;
+		}
 
 		used_events = min_t(u32, requested_events - collected_events,
 				    found_events);
-		collected_events += used_events;
 		seed_string_0 = per_cpu_ptr(&esdm_sched_seed_data_0, cpu);
-		seed_string_1 = per_cpu_ptr(&esdm_sched_seed_data_1, cpu);
+		spin_unlock_irqrestore(lock, flags);
 
-		/* can use a consecutive block as seed chunk */
+		/* Copy from the reserved unread ring segment outside the lock. */
 		if (w_pos > r_pos) {
-			drbg_string_fill(
-				seed_string_0,
-				(u8 *)(*per_cpu_ptr(&esdm_sched_array, cpu) +
-				       r_pos),
-				used_events * sizeof(u64));
-			list_add_tail(&seed_string_0->list, &seedlist);
-		} else { /* need to skip parts in the 'middle' of the event array */
-			u32 used_at_end = ESDM_DATA_NUM_VALUES - r_pos;
+			memcpy(seed_buf, sched_array + r_pos,
+			       used_events * sizeof(u64));
+		} else {
+			u32 used_at_end = min_t(u32,
+						ESDM_DATA_NUM_VALUES - r_pos,
+						used_events);
 
-			drbg_string_fill(
-				seed_string_0,
-				(u8 *)(*per_cpu_ptr(&esdm_sched_array, cpu) +
-				       r_pos),
-				used_at_end * sizeof(u64));
-			list_add_tail(&seed_string_0->list, &seedlist);
-
+			memcpy(seed_buf, sched_array + r_pos,
+			       used_at_end * sizeof(u64));
 			if (used_at_end < used_events) {
-				drbg_string_fill(
-					seed_string_1,
-					(u8 *)*per_cpu_ptr(&esdm_sched_array,
-							   cpu),
-					(used_events - used_at_end) *
-						sizeof(u64));
-				list_add_tail(&seed_string_1->list, &seedlist);
+				memcpy(seed_buf + used_at_end, sched_array,
+				       (used_events - used_at_end) *
+					       sizeof(u64));
 			}
 		}
 
+		drbg_string_fill(seed_string_0, (u8 *)seed_buf,
+				 used_events * sizeof(u64));
+		list_add_tail(&seed_string_0->list, &seedlist);
+
+		spin_lock_irqsave(lock, flags);
 		smp_store_release(per_cpu_ptr(&esdm_sched_array_rp, cpu),
 				  (r_pos + used_events) &
 					  ESDM_DATA_NUM_VALUES_MASK);
+		spin_unlock_irqrestore(lock, flags);
+		collected_events += used_events;
 
 		pr_debug(
 			"%u scheduler-based events used from entropy array of CPU %d, %u scheduler-based events remain unused\n",
@@ -324,9 +452,14 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 	/* only set entropy, when generate was successful */
 	eb->e_bits = 0;
 
+	if (!esdm_sched_op_begin())
+		return;
+
+	mutex_lock(&esdm_sched_extract_lock);
+
 	/* Only deliver entropy when SP800-90B self test is completed */
 	if (!esdm_sp80090b_startup_complete_es(esdm_int_es_sched)) {
-		return;
+		goto out;
 	}
 
 	/*
@@ -334,10 +467,10 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 	 * default case (no initialize with additional 64 Bit) is already counted in esdm_sched_avail_entropy()
 	 * add additional 64 bit in order to match 128 extra bit on full init
 	 */
-	if (esdm_sched_avail_entropy(0) <
+	if (__esdm_sched_avail_entropy() <
 	    full_blocks * esdm_security_strength +
 		    full_blocks * esdm_compress_osr()) {
-		return;
+		goto out;
 	}
 
 	done = 0;
@@ -358,6 +491,9 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 	eb->e_bits = requested_bits;
 
 out:
+	esdm_sched_wipe_seed_bufs();
+	mutex_unlock(&esdm_sched_extract_lock);
+	esdm_sched_op_end();
 	return;
 }
 
@@ -367,18 +503,35 @@ out:
  */
 static void esdm_sched_array_add(u64 data)
 {
-	u64 *sched_array = READ_ONCE(*this_cpu_ptr(&esdm_sched_array));
-	u32 w_pos = smp_load_acquire(this_cpu_ptr(&esdm_sched_array_wp));
-	u32 r_pos = READ_ONCE(*this_cpu_ptr(&esdm_sched_array_rp));
+	spinlock_t *lock;
+	u64 *sched_array;
+	u32 w_pos, r_pos;
+	unsigned long flags;
 
-	// full?
-	if (((w_pos + 1) & ESDM_DATA_NUM_VALUES_MASK) == r_pos) {
+	if (!esdm_sched_op_begin())
 		return;
-	}
+
+	preempt_disable();
+	lock = raw_cpu_ptr(&esdm_sched_array_lock);
+	spin_lock_irqsave(lock, flags);
+	sched_array = READ_ONCE(*raw_cpu_ptr(&esdm_sched_array));
+	if (!sched_array)
+		goto out;
+	w_pos = smp_load_acquire(raw_cpu_ptr(&esdm_sched_array_wp));
+	r_pos = READ_ONCE(*raw_cpu_ptr(&esdm_sched_array_rp));
+
+	/* full? */
+	if (((w_pos + 1) & ESDM_DATA_NUM_VALUES_MASK) == r_pos)
+		goto out;
 
 	sched_array[w_pos] = data;
-	smp_store_release(this_cpu_ptr(&esdm_sched_array_wp),
+	smp_store_release(raw_cpu_ptr(&esdm_sched_array_wp),
 			  (w_pos + 1) & ESDM_DATA_NUM_VALUES_MASK);
+
+out:
+	spin_unlock_irqrestore(lock, flags);
+	preempt_enable();
+	esdm_sched_op_end();
 }
 
 static void esdm_time_process_common(u64 time, void (*add_time)(u64 data))
@@ -470,6 +623,7 @@ int __init esdm_es_sched_module_init(void)
 	int ret;
 	int cpu;
 
+	esdm_sched_set_ready(false);
 	if (!esdm_highres_timer()) {
 		pr_warn("Not registering sched. hook (missing highres timer)!\n");
 		return -EINVAL;
@@ -477,10 +631,19 @@ int __init esdm_es_sched_module_init(void)
 
 	for_each_possible_cpu(cpu)
 	{
+		spinlock_t *sched_array_lock =
+			per_cpu_ptr(&esdm_sched_array_lock, cpu);
 		u64 **sched_array_cpu = per_cpu_ptr(&esdm_sched_array, cpu);
+		u64 **sched_seed_buf_cpu = per_cpu_ptr(&esdm_sched_seed_buf, cpu);
+
+		spin_lock_init(sched_array_lock);
 		*sched_array_cpu =
 			kmalloc(ESDM_DATA_NUM_VALUES * sizeof(u64), GFP_KERNEL);
 		if (!(*sched_array_cpu))
+			goto free_mem;
+		*sched_seed_buf_cpu =
+			kmalloc(ESDM_DATA_NUM_VALUES * sizeof(u64), GFP_KERNEL);
+		if (!(*sched_seed_buf_cpu))
 			goto free_mem;
 	}
 
@@ -502,17 +665,22 @@ int __init esdm_es_sched_module_init(void)
 		goto free_mem;
 	}
 
+	esdm_sched_set_ready(true);
 	pr_info("ESDM Scheduler ES registered, DRBG: %s\n",
 		esdm_drbg_cb->drbg_name());
 
 	return 0;
 
 free_mem:
+	esdm_sched_set_ready(false);
 	for_each_possible_cpu(cpu)
 	{
 		u64 **sched_array_cpu = per_cpu_ptr(&esdm_sched_array, cpu);
+		u64 **sched_seed_buf_cpu = per_cpu_ptr(&esdm_sched_seed_buf, cpu);
 		kfree_sensitive(*sched_array_cpu);
 		*sched_array_cpu = NULL;
+		kfree_sensitive(*sched_seed_buf_cpu);
+		*sched_seed_buf_cpu = NULL;
 	}
 	return -ENOMEM;
 }
@@ -527,9 +695,11 @@ void esdm_es_sched_module_exit(void)
 	/* we cannot really guarantee, that this is enough on SMP systems without
 	 * adding global locks, which are hindering performance 99% of the time.
 	 * -> ONLY UNLOAD FOR DEBUGGING and DEVELOPMENT PURPOSES <- */
+	esdm_sched_set_ready(false);
 	preempt_disable();
 	esdm_sched_unregister(esdm_sched_randomness);
 	preempt_enable();
+	wait_event(esdm_sched_active_wait, esdm_sched_ops_drained());
 
 	if (esdm_sched_drbg_state) {
 		esdm_drbg_cb->drbg_dealloc(esdm_sched_drbg_state);
@@ -538,13 +708,16 @@ void esdm_es_sched_module_exit(void)
 		pr_warn("ESDM Scheduler ES DRBG state was never registered!\n");
 	}
 
-	esdm_sched_reset();
+	__esdm_sched_reset();
 
 	for_each_possible_cpu(cpu)
 	{
 		u64 **sched_array_cpu = per_cpu_ptr(&esdm_sched_array, cpu);
+		u64 **sched_seed_buf_cpu = per_cpu_ptr(&esdm_sched_seed_buf, cpu);
 		kfree_sensitive(*sched_array_cpu);
 		*sched_array_cpu = NULL;
+		kfree_sensitive(*sched_seed_buf_cpu);
+		*sched_seed_buf_cpu = NULL;
 	}
 
 	pr_info("ESDM Scheduler ES unregistered\n");
