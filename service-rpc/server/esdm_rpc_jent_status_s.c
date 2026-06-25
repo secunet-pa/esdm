@@ -33,7 +33,9 @@ void esdm_rpc_jent_status(UnprivAccess_Service *service,
 			  void *closure_data)
 {
 	JentStatusResponse response = JENT_STATUS_RESPONSE__INIT;
+	size_t status_len;
 	char *status;
+	int ret;
 	(void)service;
 
 	if (request == NULL) {
@@ -42,17 +44,27 @@ void esdm_rpc_jent_status(UnprivAccess_Service *service,
 		return;
 	}
 
-	status = malloc(ESDM_RPC_MAX_DATA);
+	status_len = min_uint32(request->maxlen, ESDM_RPC_MAX_DATA);
+	if (!status_len) {
+		response.ret = 0;
+		closure(&response, closure_data);
+		return;
+	}
+
+	status = calloc(status_len + 1, sizeof(*status));
 	if (!status) {
 		response.ret = -ENOMEM;
 		closure(&response, closure_data);
 		return;
 	}
 
-	esdm_jent_status(status,
-			 min_uint32(request->maxlen, ESDM_RPC_MAX_DATA));
-	response.ret = 0;
-	response.buffer = status;
+	ret = esdm_jent_status(status, status_len);
+	if (ret < 0) {
+		response.ret = ret;
+	} else {
+		response.ret = 0;
+		response.buffer = status;
+	}
 	closure(&response, closure_data);
 
 	free(status);

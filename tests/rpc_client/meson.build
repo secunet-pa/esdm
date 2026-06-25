@@ -52,6 +52,15 @@ if get_option('esdm-server').enabled()
 			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
 		)
 
+	rpc_jent_status_handler_test = executable(
+			'rpc_jent_status_handler_test',
+			[ 'rpc_jent_status_handler_test.c',
+			  '../../service-rpc/server/esdm_rpc_jent_status_s.c' ],
+			include_directories: [ include_dirs_client, include_dirs_server ],
+			dependencies: [ dependencies_client ],
+			link_with: [ esdm_rpc_client_lib ]
+		)
+
 	rpc_ent_lvl_test = executable(
 			'rpc_ent_lvl_test',
 			[ esdm_tester_common, 'rpc_ent_lvl.c' ],
@@ -95,6 +104,9 @@ if get_option('esdm-server').enabled()
 
 	test('RPC call status_test', rpc_status_test,
 		env: [ tester_esdm_env ],
+		is_parallel: false)
+
+	test('RPC handler jent_status regression', rpc_jent_status_handler_test,
 		is_parallel: false)
 
 	test('RPC call ent_lvl_test', rpc_ent_lvl_test,
