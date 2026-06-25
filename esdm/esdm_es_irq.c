@@ -88,6 +88,43 @@ bool esdm_irq_enabled(void)
 	return ret;
 }
 
+#if (ESDM_IRQ_ENTROPY_BLOCKS != 0)
+static void esdm_irq_buf_reset(void)
+{
+	if (irq_buf_alloced)
+		esdm_es_buf_reset(&irq_buf);
+}
+#else
+static void esdm_irq_buf_reset(void)
+{
+}
+#endif
+
+static uint32_t esdm_irq_max_data_bits(enum esdm_es_data_size data_size)
+{
+	switch (data_size) {
+	case esdm_es_data_equal:
+	case esdm_es_data_large:
+		return ESDM_DRNG_INIT_SEED_SIZE_BITS;
+	case esdm_es_data_small:
+		return ESDM_DRNG_SECURITY_STRENGTH_BITS;
+	default:
+		return 0;
+	}
+}
+
+static void esdm_irq_cap_entropy_bits(struct entropy_es *eb_es,
+				      uint32_t requested_bits)
+{
+	uint32_t capped_bits = requested_bits;
+
+	capped_bits = min_uint32(capped_bits,
+				 esdm_config_es_irq_entropy_rate());
+	capped_bits = min_uint32(capped_bits,
+				 esdm_irq_max_data_bits(esdm_irq_data_size));
+	eb_es->e_bits = min_uint32(eb_es->e_bits, capped_bits);
+}
+
 /* Caller must hold irq_mutex. */
 static void esdm_irq_set_requested_bits_locked(uint32_t requested_bits)
 {
@@ -100,6 +137,7 @@ static void esdm_irq_set_requested_bits_locked(uint32_t requested_bits)
 static int esdm_irq_set_entropy_rate_locked(uint32_t requested_bits)
 {
 	uint32_t entropy[2];
+	uint32_t entropy_rate;
 	int ret;
 
 	if (esdm_irq_entropy_fd < 0)
@@ -110,13 +148,13 @@ static int esdm_irq_set_entropy_rate_locked(uint32_t requested_bits)
 	else
 		entropy[0] = 0;
 
-	entropy[1] = esdm_config_es_irq_entropy_rate();
-	/* Convert into events */
-	if (!entropy[1])
-		entropy[1] = 0xffffffff;
-	else {
+	entropy_rate = esdm_config_es_irq_entropy_rate();
+	entropy[1] = 0;
+	if (!entropy_rate) {
+		entropy[0] |= ESDM_ES_MGR_ENTROPY_RATE_DISABLE_BIT;
+	} else {
 		entropy[1] = ESDM_DRNG_SECURITY_STRENGTH_BITS *
-			     ESDM_DRNG_SECURITY_STRENGTH_BITS / entropy[1];
+			     ESDM_DRNG_SECURITY_STRENGTH_BITS / entropy_rate;
 	}
 
 	/* Set current entropy rate */
@@ -126,6 +164,21 @@ static int esdm_irq_set_entropy_rate_locked(uint32_t requested_bits)
 
 	esdm_irq_requested_bits_set = requested_bits;
 	return 0;
+}
+
+void esdm_irq_update_entropy_rate(void)
+{
+	int ret;
+
+	mutex_lock(&irq_mutex);
+	esdm_irq_buf_reset();
+	ret = esdm_irq_set_entropy_rate_locked(esdm_irq_requested_bits_set);
+	mutex_unlock(&irq_mutex);
+
+	if (ret < 0 && ret != -EOPNOTSUPP) {
+		esdm_logger(LOGGER_WARN, LOGGER_C_ES,
+			    "Failed to update interrupt ES entropy rate policy\n");
+	}
 }
 
 /* Caller must hold irq_mutex. */
@@ -140,6 +193,9 @@ static uint32_t esdm_irq_entropylevel_locked(uint32_t requested_bits)
 	 * Note, due to esdm_config_es_sched_entropy_rate_set, IRQ and Sched ES
 	 * together are not allowed to deliver entropy.
 	 */
+
+	if (!esdm_config_es_irq_entropy_rate())
+		return 0;
 
 	if (esdm_irq_entropy_fd < 0)
 		return 0;
@@ -236,6 +292,10 @@ static int esdm_irq_initialize(void)
 	}
 
 	esdm_irq_entropy_fd = fd;
+	if (esdm_irq_set_entropy_rate_locked(esdm_irq_requested_bits_set) < 0) {
+		esdm_logger(LOGGER_WARN, LOGGER_C_ES,
+			    "Failed to synchronize interrupt ES entropy rate policy during initialization\n");
+	}
 
 	mutex_unlock(&irq_mutex);
 
@@ -266,6 +326,9 @@ static int esdm_irq_seed_monitor(void)
 	bool fd_present;
 
 	if (esdm_pool_all_nodes_seeded_get())
+		return 0;
+
+	if (!esdm_config_es_irq_entropy_rate())
 		return 0;
 
 	esdm_logger(LOGGER_DEBUG, LOGGER_C_ES, "Interrupt ES monitor check\n");
@@ -350,6 +413,9 @@ static void esdm_irq_get_sync(struct entropy_es *eb_es, uint32_t requested_bits)
 
 	mutex_lock(&irq_mutex);
 
+	if (!esdm_config_es_irq_entropy_rate())
+		goto err;
+
 	if (esdm_irq_entropy_fd < 0)
 		goto err;
 
@@ -371,6 +437,7 @@ static void esdm_irq_get_sync(struct entropy_es *eb_es, uint32_t requested_bits)
 
 	esdm_kernel_read(eb_es, esdm_irq_entropy_fd, ioctl_cmd,
 			 esdm_irq_data_size, esdm_es_irq.name);
+	esdm_irq_cap_entropy_bits(eb_es, requested_bits);
 
 	mutex_unlock(&irq_mutex);
 	return;
@@ -392,8 +459,19 @@ static void esdm_irq_buf_fill(struct entropy_es *eb_es,
 static void esdm_irq_get(struct entropy_es *eb_es, uint32_t requested_bits,
 			 bool __unused unused)
 {
-	if (esdm_es_buf_try_get(&irq_buf, eb_es, requested_bits))
+	mutex_lock(&irq_mutex);
+	if (!esdm_config_es_irq_entropy_rate()) {
+		esdm_irq_buf_reset();
+		mutex_unlock(&irq_mutex);
+		eb_es->e_bits = 0;
 		return;
+	}
+	if (esdm_es_buf_try_get(&irq_buf, eb_es, requested_bits)) {
+		esdm_irq_cap_entropy_bits(eb_es, requested_bits);
+		mutex_unlock(&irq_mutex);
+		return;
+	}
+	mutex_unlock(&irq_mutex);
 
 	esdm_irq_get_sync(eb_es, requested_bits);
 }
@@ -417,17 +495,21 @@ static void esdm_irq_es_state(char *buf, size_t buflen)
 	if (esdm_irq_entropy_fd >= 0) {
 		ssize_t ret;
 
-		esdm_irq_set_entropy_rate_locked(esdm_irq_requested_bits_set);
+		if (!esdm_config_es_irq_entropy_rate()) {
+			snprintf(buf, buflen, " disabled by policy\n");
+		} else {
+			esdm_irq_set_entropy_rate_locked(esdm_irq_requested_bits_set);
 
-		ret = ioctl(esdm_irq_entropy_fd, ESDM_IRQ_STATUS, status_p);
-		if (ret < 0) {
-			snprintf(buf, buflen,
-				 " failure in reading kernel status\n");
-		} else if (buflen < sizeof(status)) {
+			ret = ioctl(esdm_irq_entropy_fd, ESDM_IRQ_STATUS, status_p);
+			if (ret < 0) {
+				snprintf(buf, buflen,
+					 " failure in reading kernel status\n");
+			} else if (buflen < sizeof(status)) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-truncation"
-			snprintf(buf, buflen, "%s", status_p);
+				snprintf(buf, buflen, "%s", status_p);
 #pragma GCC diagnostic pop
+			}
 		}
 	} else {
 		snprintf(buf, buflen, " disabled - missing kernel support\n");

@@ -57,8 +57,12 @@
  * 1. When writing 2 * sizeof(u32): the first 4 bits are interpreted as a bit
  *    field with:
  * 	ESDM_ES_MGR_RESET_BIT set -> reset entropy source
+ * 	ESDM_ES_MGR_ENTROPY_RATE_DISABLE_BIT set -> disable / zero the
+ * 		entropy rate
  * 	ESDM_ES_MGR_REQ_BITS_MASK: amount of requested entropy in bits
- *    The second 4 bits are interpreted as entropy rate.
+ *    The second 4 bits are interpreted as entropy rate unless
+ *    ESDM_ES_MGR_ENTROPY_RATE_DISABLE_BIT is set. A zero second word without
+ *    the disable bit leaves the current entropy rate unchanged.
  *
  * Any other value is treated as an error.
  */
@@ -68,6 +72,7 @@
 #define ESDM_IRQ_STATUS _IOR(ESDMIO, 0x04, char[250])
 
 bool esdm_irq_enabled(void);
+void esdm_irq_update_entropy_rate(void);
 extern struct esdm_es_cb esdm_es_irq;
 
 #else /* ESDM_ES_IRQ */
@@ -75,6 +80,10 @@ extern struct esdm_es_cb esdm_es_irq;
 static inline bool esdm_irq_enabled(void)
 {
 	return false;
+}
+
+static inline void esdm_irq_update_entropy_rate(void)
+{
 }
 
 #endif /* ESDM_ES_IRQ */
