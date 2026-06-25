@@ -48,7 +48,7 @@ static atomic_t esdm_jent_initialized = ATOMIC_INIT(0);
 static struct rand_data *esdm_jent_state = NULL;
 
 #if (ESDM_JENT_ENTROPY_BLOCKS != 0)
-static struct esdm_es_buf esdm_jent_buf;
+static struct esdm_es_buf esdm_jent_buf = ESDM_ES_BUF_INIT;
 static struct rand_data *esdm_jent_state_thread = NULL;
 #endif
 

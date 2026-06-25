@@ -26,6 +26,7 @@
 #include "atomic_bool.h"
 #include "bool.h"
 #include "esdm_es_mgr_cb.h"
+#include "mutex.h"
 
 enum esdm_es_buf_state {
 	esdm_es_buf_empty,
@@ -48,8 +49,12 @@ struct esdm_es_buf {
 	unsigned int mask;
 	atomic_t idx;
 	atomic_bool_t monitor_initialized;
+	bool lock_initialized;
+	mutex_t lock;
 	const char *name;
 };
+
+#define ESDM_ES_BUF_INIT { .lock_initialized = true, .lock = MUTEX_UNLOCKED }
 
 /*
  * Allocate the block cache. num_blocks must be a power of two and >= 4.
@@ -61,6 +66,13 @@ int esdm_es_buf_alloc(struct esdm_es_buf *buf, unsigned int num_blocks,
 
 /* Release all resources and zero-out cached entropy. */
 void esdm_es_buf_free(struct esdm_es_buf *buf);
+
+/* Serialize cache operations when invalidation must be ordered externally. */
+void esdm_es_buf_lock(struct esdm_es_buf *buf);
+void esdm_es_buf_unlock(struct esdm_es_buf *buf);
+
+/* Reset all slots to empty and clear cached entropy. Caller must hold lock. */
+void esdm_es_buf_reset_locked(struct esdm_es_buf *buf);
 
 /*
  * Reset all slots to empty and clear cached entropy. Allowed to be called on

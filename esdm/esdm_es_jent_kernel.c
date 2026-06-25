@@ -36,7 +36,7 @@ static struct kcapi_handle *jent_rng = NULL;
 static DEFINE_MUTEX_UNLOCKED(jent_rng_mutex);
 
 #if (ESDM_JENT_KERNEL_ENTROPY_BLOCKS != 0)
-static struct esdm_es_buf jent_kernel_buf;
+static struct esdm_es_buf jent_kernel_buf = ESDM_ES_BUF_INIT;
 static bool jent_kernel_buf_alloced = false;
 #endif
 

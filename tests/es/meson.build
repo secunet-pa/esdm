@@ -34,6 +34,16 @@ if get_option('es_kernel').enabled()
 	test('ES Kernel', es_krng_tester)
 endif
 
+es_buf_tester = executable(
+	'es_buf_tester',
+	[ 'es_buf_test.c' ],
+	dependencies: dependencies_server,
+	include_directories: include_dirs_server,
+	link_with: esdm_static_lib,
+)
+
+test('ES Buffer', es_buf_tester)
+
 if get_option('es_sched').enabled()
 	es_sched_tester = executable(
 		'es_sched_tester',

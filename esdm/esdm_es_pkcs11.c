@@ -95,7 +95,7 @@ static void esdm_es_pkcs11_clear_runtime_token_label_locked(void)
 }
 
 #if (ESDM_PKCS11_ENTROPY_BLOCKS != 0)
-static struct esdm_es_buf pkcs11_buf;
+static struct esdm_es_buf pkcs11_buf = ESDM_ES_BUF_INIT;
 static bool pkcs11_buf_alloced = false;
 #endif
 
@@ -619,6 +619,11 @@ int esdm_es_pkcs11_set_token_label(const char *label)
 			return -ENOMEM;
 	}
 
+#if (ESDM_PKCS11_ENTROPY_BLOCKS != 0)
+	if (pkcs11_buf_alloced)
+		esdm_es_buf_lock(&pkcs11_buf);
+#endif
+
 	mutex_lock(&pkcs11_mutex);
 
 	old = pkcs11_runtime_token_label;
@@ -627,11 +632,16 @@ int esdm_es_pkcs11_set_token_label(const char *label)
 	/* Re-open the module so the new label is honored immediately. */
 	ret = esdm_es_pkcs11_open_module_locked();
 
+#if (ESDM_PKCS11_ENTROPY_BLOCKS != 0)
+	if (pkcs11_buf_alloced)
+		esdm_es_buf_reset_locked(&pkcs11_buf);
+#endif
+
 	mutex_unlock(&pkcs11_mutex);
 
 #if (ESDM_PKCS11_ENTROPY_BLOCKS != 0)
 	if (pkcs11_buf_alloced)
-		esdm_es_buf_reset(&pkcs11_buf);
+		esdm_es_buf_unlock(&pkcs11_buf);
 #endif
 
 	free(old);

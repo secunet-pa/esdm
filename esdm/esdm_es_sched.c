@@ -48,7 +48,7 @@ static enum esdm_es_data_size esdm_sched_data_size = esdm_es_data_equal;
 static DEFINE_MUTEX_UNLOCKED(sched_mutex);
 
 #if (ESDM_SCHED_ENTROPY_BLOCKS != 0)
-static struct esdm_es_buf sched_buf;
+static struct esdm_es_buf sched_buf = ESDM_ES_BUF_INIT;
 static bool sched_buf_alloced = false;
 
 static void esdm_sched_buf_fill(struct entropy_es *eb_es,
