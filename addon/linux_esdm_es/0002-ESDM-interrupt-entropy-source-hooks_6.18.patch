@@ -89,36 +89,81 @@ index 000000000000..5a21672216bc
 +
 +#include <linux/esdm_irq.h>
 +#include <linux/module.h>
++#include <linux/rcupdate.h>
 +
-+static esdm_irq_randomness_t esdm_irq_randomness_func = NULL;
++static DEFINE_SPINLOCK(esdm_irq_randomness_lock);
++static esdm_irq_randomness_t __rcu esdm_irq_randomness_func = NULL;
++static struct module *esdm_irq_randomness_owner = NULL;
 +
 +int add_esdm_interrupt_randomness(int irq)
 +{
-+	if (!esdm_irq_randomness_func)
-+		return 0;
++	esdm_irq_randomness_t func;
 +
-+	esdm_irq_randomness_func(irq);
++	rcu_read_lock();
++	func = rcu_dereference(esdm_irq_randomness_func);
++	if (!func) {
++		rcu_read_unlock();
++		return 0;
++	}
++
++	func(irq);
++	rcu_read_unlock();
 +	return 1;
 +}
 +
 +int esdm_irq_register(esdm_irq_randomness_t func)
 +{
++	unsigned long flags;
++	struct module *owner;
++	int ret = 0;
++
 +	if (!func)
 +		return -EINVAL;
 +
-+	if (cmpxchg(&esdm_irq_randomness_func, NULL, func) != NULL)
-+		return -EAGAIN;
-+	return 0;
++	owner = __module_text_address((unsigned long)func);
++	if (!owner)
++		return -EINVAL;
++	if (!try_module_get(owner))
++		return -ENODEV;
++
++	spin_lock_irqsave(&esdm_irq_randomness_lock, flags);
++	if (rcu_access_pointer(esdm_irq_randomness_func)) {
++		ret = -EAGAIN;
++	} else {
++		esdm_irq_randomness_owner = owner;
++		rcu_assign_pointer(esdm_irq_randomness_func, func);
++	}
++	spin_unlock_irqrestore(&esdm_irq_randomness_lock, flags);
++
++	if (ret)
++		module_put(owner);
++
++	return ret;
 +}
 +EXPORT_SYMBOL(esdm_irq_register);
 +
 +void esdm_irq_unregister(esdm_irq_randomness_t func)
 +{
++	unsigned long flags;
++	struct module *owner;
++
 +	if (!func)
 +		return;
 +
-+	if (cmpxchg(&esdm_irq_randomness_func, func, NULL) != func)
++	spin_lock_irqsave(&esdm_irq_randomness_lock, flags);
++	if (rcu_access_pointer(esdm_irq_randomness_func) != func) {
++		spin_unlock_irqrestore(&esdm_irq_randomness_lock, flags);
 +		pr_warn("Cannot unregister ESDM irquler callback\n");
++		return;
++	}
++	owner = esdm_irq_randomness_owner;
++	esdm_irq_randomness_owner = NULL;
++	RCU_INIT_POINTER(esdm_irq_randomness_func, NULL);
++	spin_unlock_irqrestore(&esdm_irq_randomness_lock, flags);
++
++	synchronize_rcu();
++	if (owner)
++		module_put(owner);
 +}
 +EXPORT_SYMBOL(esdm_irq_unregister);
 diff --git a/include/linux/esdm_irq.h b/include/linux/esdm_irq.h
@@ -136,6 +181,7 @@ index 000000000000..b4a0ebb3fba2
 +#define _ESDM_IRQ_H
 +
 +#include <linux/irq.h>
++#include <linux/module.h>
 +
 +typedef void (*esdm_irq_randomness_t)(int irq);
 +
