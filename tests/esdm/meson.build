@@ -31,6 +31,14 @@ if get_option('esdm-server').enabled()
 		dependencies: dependencies_server,
 	)
 
+	threading_support_wait_regression_test = executable(
+		'threading_support_wait_regression_test',
+		[ 'threading_support_wait_regression_test.c' ],
+		include_directories: include_dirs_server,
+		link_with: esdm_common_static_lib,
+		dependencies: dependencies_server,
+	)
+
 	esdm_drng_mgr_max_wo_reseed_test = executable(
 		'esdm_drng_mgr_max_wo_reseed_test',
 		[ 'esdm_drng_mgr_max_wo_reseed_test.c' ],
@@ -67,6 +75,9 @@ if get_option('esdm-server').enabled()
 	test('ESDM API call esdm_version', esdm_version_test)
 	test('ESDM API call esdm_get_random_bytes_full', esdm_get_random_bytes_full_test)
 	test('ESDM API call esdm_get_random_bytes', esdm_get_random_bytes_test)
+	test('Threading support wait regression',
+		threading_support_wait_regression_test,
+		is_parallel: false)
 	test('ESDM DRNG manager max w/o reseed - 1 DRNG', esdm_drng_mgr_max_wo_reseed_test,
 		args : [ '1' ],
 		is_parallel: false)
