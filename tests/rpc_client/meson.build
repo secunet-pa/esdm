@@ -68,6 +68,16 @@ if get_option('esdm-server').enabled()
 			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
 		)
 
+	rpc_fini_service_busy_test = executable(
+			'rpc_fini_service_busy_test',
+			[ service_rpc_src, client_rpc_src,
+			  'rpc_fini_service_busy_test.c' ],
+			include_directories: include_dirs_client,
+			dependencies: [ dependencies_client ],
+			link_args: [ '-Wl,--wrap=free' ],
+			link_with: [ esdm_common_static_lib ]
+		)
+
 	# Available test targets:
 	#	esdm-server: esdm_server
 	#	esdm-cuse-random: esdm_cuse_random
@@ -103,5 +113,8 @@ if get_option('esdm-server').enabled()
 
 	test('RPC call seed_lvl_test', rpc_seed_lvl_test,
 		env: [ tester_esdm_env ],
+		is_parallel: false)
+
+	test('RPC client busy teardown test', rpc_fini_service_busy_test,
 		is_parallel: false)
 endif
