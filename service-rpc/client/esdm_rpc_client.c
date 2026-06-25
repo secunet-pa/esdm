@@ -55,6 +55,10 @@ struct esdm_rpcc_write_buf {
 static void register_fork_handler_unprivileged(void);
 static void register_fork_handler_privileged(void);
 
+#ifdef ESDM_TESTMODE
+DSO_PUBLIC int esdm_rpcc_test_get_service_zero_count(void);
+#endif
+
 static void reset_conn_socket(esdm_rpc_client_connection_t *rpc_conn)
 {
 	if (rpc_conn == NULL) {
@@ -613,17 +617,19 @@ static uint32_t esdm_rpcc_curr_node(void)
 }
 
 static void esdm_rpcc_fini_service(esdm_rpc_client_connection_t **rpc_conn,
-				   uint32_t *num)
+				   uint32_t *num,
+				   atomic_t *service_refs)
 {
 	struct timespec abstime;
+	struct timespec waittime = { .tv_sec = 0, .tv_nsec = 1000000 };
 	esdm_rpc_client_connection_t *rpc_conn_array;
 	esdm_rpc_client_connection_t *rpc_conn_p;
 	uint32_t i, num_conn = *num;
 	int lock_res;
 
 	/* Atomic exchange */
-	*num = 0;
 	rpc_conn_array = __sync_lock_test_and_set(rpc_conn, NULL);
+	*num = 0;
 	if (!rpc_conn_array)
 		return;
 
@@ -634,6 +640,27 @@ static void esdm_rpcc_fini_service(esdm_rpc_client_connection_t **rpc_conn,
 	/* Tell everybody that the connection is about to terminate */
 	for (i = 0; i < num_conn; i++, rpc_conn_p++)
 		atomic_set(&rpc_conn_p->state, esdm_rpcc_in_termination);
+
+	/*
+	 * Wait until concurrent getters either obtained a connection lock or
+	 * observed the termination state. Do not wait forever, as a stalled
+	 * getter must not block shutdown indefinitely.
+	 */
+	clock_gettime(CLOCK_MONOTONIC, &abstime);
+	abstime.tv_sec += 1;
+	while (atomic_read(service_refs) > 0) {
+		struct timespec currtime;
+
+		clock_gettime(CLOCK_MONOTONIC, &currtime);
+		if (currtime.tv_sec > abstime.tv_sec ||
+		    (currtime.tv_sec == abstime.tv_sec &&
+		     currtime.tv_nsec >= abstime.tv_nsec)) {
+			esdm_logger(LOGGER_WARN, LOGGER_C_ANY,
+				    "RPC client shutdown timed out while waiting for in-flight getters\n");
+			break;
+		}
+		nanosleep(&waittime, NULL);
+	}
 
 	/*
 	 * Wait until the processing for a connection completed and then delete
@@ -753,14 +780,20 @@ static int esdm_rpcc_get_service(esdm_rpc_client_connection_t *rpc_conn_array,
 				 void *int_data)
 {
 	esdm_rpc_client_connection_t *rpc_conn_p;
-	/* Protection against client programming errors */
-	uint32_t node = min_uint32(esdm_rpcc_curr_node(), num_conn);
+	uint32_t node;
 	bool found_unused_conn = false;
 	int ret = 0;
 	uint32_t i;
 
 	CKNULL(rpc_conn_array, -EFAULT);
 	CKNULL(ret_rpc_conn, -EFAULT);
+	if (!num_conn) {
+		*ret_rpc_conn = NULL;
+		return -ESHUTDOWN;
+	}
+
+	/* Protection against client programming errors */
+	node = min_uint32(esdm_rpcc_curr_node(), num_conn);
 
 	/*
 	 * Always using a fixed connection based on the current
@@ -781,15 +814,34 @@ static int esdm_rpcc_get_service(esdm_rpc_client_connection_t *rpc_conn_array,
 	}
 
 	if (!found_unused_conn) {
+		int lock_res;
+		struct timespec abstime;
+
 		rpc_conn_p = rpc_conn_array + node % num_conn;
 
 		/*
 		 * Wait until the previous call completed - each connection
-		 * handle has only one caller at one given time. Lock the
-		 * ref_cnt if we obtained the connection handle.
+		 * handle has only one caller at one given time. Recheck the
+		 * shutdown state whenever the wait times out.
 		 */
-		mutex_w_lock(&rpc_conn_p->ref_cnt);
-		found_unused_conn = true;
+		do {
+			clock_gettime(CLOCK_MONOTONIC, &abstime);
+			abstime.tv_sec += 1;
+			lock_res = mutex_w_timedlock(&rpc_conn_p->ref_cnt, &abstime);
+			if (lock_res == 0) {
+				found_unused_conn = true;
+				break;
+			}
+			if (lock_res != ETIMEDOUT) {
+				*ret_rpc_conn = NULL;
+				return -lock_res;
+			}
+			if (atomic_read(&rpc_conn_p->state) !=
+			    esdm_rpcc_initialized) {
+				*ret_rpc_conn = NULL;
+				return -ESHUTDOWN;
+			}
+		} while (lock_res == ETIMEDOUT);
 	}
 
 	if (atomic_read(&rpc_conn_p->state) != esdm_rpcc_initialized) {
@@ -821,13 +873,23 @@ static void esdm_rpcc_put_service(esdm_rpc_client_connection_t *rpc_conn)
  ******************************************************************************/
 static esdm_rpc_client_connection_t *unpriv_rpc_conn = NULL;
 static uint32_t unpriv_rpc_conn_num = 0;
+static atomic_t unpriv_rpc_conn_refs = ATOMIC_INIT(0);
+static esdm_rpc_client_connection_t *priv_rpc_conn = NULL;
+static uint32_t priv_rpc_conn_num = 0;
+static atomic_t priv_rpc_conn_refs = ATOMIC_INIT(0);
 
 DSO_PUBLIC
 int esdm_rpcc_get_unpriv_service(esdm_rpc_client_connection_t **rpc_conn,
 				 void *int_data)
 {
-	return esdm_rpcc_get_service(unpriv_rpc_conn, unpriv_rpc_conn_num,
-				     rpc_conn, int_data);
+	int ret;
+
+	atomic_inc(&unpriv_rpc_conn_refs);
+	ret = esdm_rpcc_get_service(unpriv_rpc_conn, unpriv_rpc_conn_num,
+				    rpc_conn, int_data);
+	atomic_dec(&unpriv_rpc_conn_refs);
+
+	return ret;
 }
 
 DSO_PUBLIC
@@ -849,21 +911,25 @@ int esdm_rpcc_init_unpriv_service(esdm_rpcc_interrupt_func_t interrupt_func)
 DSO_PUBLIC
 void esdm_rpcc_fini_unpriv_service(void)
 {
-	esdm_rpcc_fini_service(&unpriv_rpc_conn, &unpriv_rpc_conn_num);
+	esdm_rpcc_fini_service(&unpriv_rpc_conn, &unpriv_rpc_conn_num,
+			      &unpriv_rpc_conn_refs);
 }
 
 /******************************************************************************
  * Privileged connection
  ******************************************************************************/
-static esdm_rpc_client_connection_t *priv_rpc_conn = NULL;
-static uint32_t priv_rpc_conn_num = 0;
-
 DSO_PUBLIC
 int esdm_rpcc_get_priv_service(esdm_rpc_client_connection_t **rpc_conn,
 			       void *int_data)
 {
-	return esdm_rpcc_get_service(priv_rpc_conn, priv_rpc_conn_num, rpc_conn,
-				     int_data);
+	int ret;
+
+	atomic_inc(&priv_rpc_conn_refs);
+	ret = esdm_rpcc_get_service(priv_rpc_conn, priv_rpc_conn_num, rpc_conn,
+				    int_data);
+	atomic_dec(&priv_rpc_conn_refs);
+
+	return ret;
 }
 
 DSO_PUBLIC
@@ -885,8 +951,20 @@ int esdm_rpcc_init_priv_service(esdm_rpcc_interrupt_func_t interrupt_func)
 DSO_PUBLIC
 void esdm_rpcc_fini_priv_service(void)
 {
-	esdm_rpcc_fini_service(&priv_rpc_conn, &priv_rpc_conn_num);
+	esdm_rpcc_fini_service(&priv_rpc_conn, &priv_rpc_conn_num,
+			      &priv_rpc_conn_refs);
 }
+
+#ifdef ESDM_TESTMODE
+DSO_PUBLIC
+int esdm_rpcc_test_get_service_zero_count(void)
+{
+	esdm_rpc_client_connection_t *rpc_conn = NULL;
+
+	return esdm_rpcc_get_service(
+		(esdm_rpc_client_connection_t *)(void *)1, 0, &rpc_conn, NULL);
+}
+#endif
 
 /******************************************************************************
  * Fork Handling
@@ -898,6 +976,8 @@ static pid_t owner_pid_privileged = -1;
 static void cleanup_after_fork_unprivileged(void)
 {
 	uint32_t i;
+
+	atomic_set(&unpriv_rpc_conn_refs, 0);
 
 	/* close all unprivileged sockets and reinit robust mutexes */
 	for (i = 0; i < unpriv_rpc_conn_num; ++i) {
@@ -913,6 +993,8 @@ static void cleanup_after_fork_unprivileged(void)
 static void cleanup_after_fork_privileged(void)
 {
 	uint32_t i;
+
+	atomic_set(&priv_rpc_conn_refs, 0);
 
 	/* close all privileged sockets and reinit robust mutexes */
 	for (i = 0; i < priv_rpc_conn_num; ++i) {
