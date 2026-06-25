@@ -281,6 +281,7 @@ static int esdm_rpc_client_write_data_fd(esdm_rpc_client_connection_t *rpc_conn,
  */
 static int esdm_rpc_client_pack(const ProtobufCMessage *message,
 				unsigned int method_index,
+				uint32_t request_id,
 				esdm_rpc_client_connection_t *rpc_conn)
 {
 #define ESDM_RPCC_BUF_WRITE_HEADER_SZ (sizeof(struct esdm_rpc_proto_cs_header))
@@ -306,7 +307,7 @@ static int esdm_rpc_client_pack(const ProtobufCMessage *message,
 	cs_header = (struct esdm_rpc_proto_cs_header *)rpc_conn->buf;
 	cs_header->method_index = le_bswap32(method_index);
 	cs_header->message_length = le_bswap32(message_length);
-	cs_header->request_id = le_bswap32(0);
+	cs_header->request_id = le_bswap32(request_id);
 
 	esdm_logger(
 		LOGGER_DEBUG, LOGGER_C_RPC,
@@ -342,6 +343,7 @@ out:
 static int
 esdm_rpc_client_read_handler(esdm_rpc_client_connection_t *rpc_conn,
 			     const ProtobufCMessageDescriptor *message_desc,
+			     unsigned int method_index, uint32_t request_id,
 			     ProtobufCClosure closure, void *closure_data)
 {
 	static const int CLIENT_RX_TIMEOUT_MS =
@@ -397,7 +399,13 @@ esdm_rpc_client_read_handler(esdm_rpc_client_connection_t *rpc_conn,
 		/* Handle a read timeout */
 		if (received < 0) {
 			if (pret == 0) {
-				/* Trigger the re-submission of the request */
+				/*
+				 * Discard the timed-out transaction before retrying. With
+				 * SOCK_SEQPACKET the server may still process the request and
+				 * queue a response on this socket later, which would
+				 * desynchronize subsequent RPCs if we reused the connection.
+				 */
+				reset_conn_socket(rpc_conn);
 				ret = -EAGAIN;
 				goto out;
 			}
@@ -425,6 +433,18 @@ esdm_rpc_client_read_handler(esdm_rpc_client_connection_t *rpc_conn,
 			header->status_code, header->message_length,
 			header->method_index, header->request_id);
 
+		if (header->method_index != method_index ||
+		    header->request_id != request_id) {
+			esdm_logger(
+				LOGGER_ERR, LOGGER_C_RPC,
+				"Unexpected RPC response correlation data: method %u/%u request %u/%u\n",
+				header->method_index, method_index,
+				header->request_id, request_id);
+			reset_conn_socket(rpc_conn);
+			ret = -EPROTO;
+			break;
+		}
+
 		/*
 		 * Reject if the server specified too much buffer
 		 * data. As the server also checks this, it is a
@@ -443,7 +463,7 @@ esdm_rpc_client_read_handler(esdm_rpc_client_connection_t *rpc_conn,
 		}
 	} while (received <= 0 && retries <= ESDM_MAX_RX_TX_RETRIES);
 
-	if (!interrupted && header &&
+	if (!interrupted && ret == 0 && header &&
 	    header->status_code == PROTOBUF_C_RPC_STATUS_CODE_SUCCESS) {
 		/*
 		 * We now have a filled buffer that has a header and received
@@ -504,9 +524,15 @@ static void esdm_client_invoke(ProtobufCService *service,
 		(double)ESDM_RPC_IDLE_TIMEOUT_USEC / 1E6 / 2.0;
 	struct timespec current_time;
 	double used_before_secs;
+	uint32_t request_id;
+	unsigned int timeout_retries = 0;
 	int ret;
 
 	mutex_w_lock(&rpc_conn->lock);
+
+	request_id = ++rpc_conn->next_request_id;
+	if (request_id == 0)
+		request_id = ++rpc_conn->next_request_id;
 
 	do {
 		clock_gettime(CLOCK_MONOTONIC, &current_time);
@@ -529,13 +555,25 @@ static void esdm_client_invoke(ProtobufCService *service,
 		}
 
 		/* Pack the protobuf-c data and send it over the wire */
-		CKINT_LOG(esdm_rpc_client_pack(input, method_index, rpc_conn),
+		CKINT_LOG(esdm_rpc_client_pack(input, method_index, request_id,
+				      rpc_conn),
 			  "Sending of data failed: %d\n", ret);
 
 		/* Receive data */
 		ret = esdm_rpc_client_read_handler(rpc_conn, method->output,
-						   closure, closure_data);
-		/* EAGAIN is ok here, since sockets are non-blocking now */
+						   method_index, request_id,
+					   closure, closure_data);
+		/*
+		 * A read timeout returns -EAGAIN after resetting the socket so the
+		 * request is retried on a fresh connection.
+		 */
+		if (ret == -EAGAIN) {
+			if (++timeout_retries > ESDM_MAX_RX_TX_RETRIES) {
+				ret = -ETIMEDOUT;
+				break;
+			}
+			nanosleep(&esdm_client_poll_ts, NULL);
+		}
 		if (ret < 0 && ret != -EAGAIN) {
 			esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
 				    "Receiving of data failed: %d\n", ret);
@@ -575,6 +613,7 @@ static int esdm_init_proto_service(const ProtobufCServiceDescriptor *descriptor,
 	rpc_conn->interrupt_func = interrupt_func;
 
 	memset_secure(rpc_conn->buf, 0, sizeof(rpc_conn->buf));
+	rpc_conn->next_request_id = 0;
 
 	service->descriptor = descriptor;
 	service->invoke = esdm_client_invoke;
