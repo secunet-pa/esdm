@@ -23,6 +23,7 @@
 #include <poll.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/shm.h>
@@ -836,14 +837,68 @@ void esdm_cuse_ioctl(int backend_fd, fuse_req_t req, unsigned long cmd,
  * Poll system call handler
  ******************************************************************************/
 
-#define ESDM_CUSE_MAX_PH 16
+#define ESDM_CUSE_POLL_GROW_SIZE 16
+#define ESDM_CUSE_MAX_POLL_PID 4
+#define ESDM_CUSE_MAX_POLL_UID 256
+#define ESDM_CUSE_MAX_POLL_HANDLES 4096
 struct esdm_cuse_poll {
 	uint64_t fh;
 	struct fuse_pollhandle *ph;
 	uint32_t poll_events;
+	uid_t uid;
+	pid_t pid;
 };
-static struct esdm_cuse_poll esdm_cuse_polls[ESDM_CUSE_MAX_PH];
+static struct esdm_cuse_poll *esdm_cuse_polls = NULL;
+static size_t esdm_cuse_polls_len = 0;
+static size_t esdm_cuse_polls_cap = 0;
 static DEFINE_MUTEX_W_UNLOCKED(esdm_cuse_ph_lock);
+
+static void esdm_cuse_poll_reset_slot(struct esdm_cuse_poll *slot)
+{
+	slot->fh = 0;
+	slot->ph = NULL;
+	slot->poll_events = 0;
+	slot->uid = 0;
+	slot->pid = 0;
+}
+
+static int esdm_cuse_poll_grow(void)
+{
+	struct esdm_cuse_poll *tmp;
+	size_t old_cap = esdm_cuse_polls_cap;
+	size_t new_cap;
+	size_t i;
+
+	if (old_cap >= ESDM_CUSE_MAX_POLL_HANDLES)
+		return -ENOSPC;
+	if (old_cap > SIZE_MAX - ESDM_CUSE_POLL_GROW_SIZE)
+		return -EOVERFLOW;
+
+	new_cap = old_cap + ESDM_CUSE_POLL_GROW_SIZE;
+	if (new_cap > ESDM_CUSE_MAX_POLL_HANDLES)
+		new_cap = ESDM_CUSE_MAX_POLL_HANDLES;
+	if (new_cap > SIZE_MAX / sizeof(*esdm_cuse_polls))
+		return -EOVERFLOW;
+
+	tmp = realloc(esdm_cuse_polls, new_cap * sizeof(*esdm_cuse_polls));
+	if (!tmp)
+		return -ENOMEM;
+
+	esdm_cuse_polls = tmp;
+	esdm_cuse_polls_cap = new_cap;
+
+	for (i = old_cap; i < new_cap; i++)
+		esdm_cuse_poll_reset_slot(&esdm_cuse_polls[i]);
+
+	return 0;
+}
+
+static void esdm_cuse_poll_compact(void)
+{
+	while (esdm_cuse_polls_len > 0 &&
+	       !esdm_cuse_polls[esdm_cuse_polls_len - 1].ph)
+		esdm_cuse_polls_len--;
+}
 
 static void esdm_cuse_get_pollmask(unsigned int *outmask)
 {
@@ -882,7 +937,13 @@ static void esdm_cuse_set_pollmask(unsigned int request_events,
 void esdm_cuse_poll(fuse_req_t req, struct fuse_file_info *fi,
 		    struct fuse_pollhandle *ph)
 {
-	unsigned int i, mask;
+	uid_t uid = fuse_req_ctx(req)->uid;
+	pid_t pid = fuse_req_ctx(req)->pid;
+	bool privileged = esdm_cuse_client_privileged(req);
+	size_t i, free_slot, uid_polls = 0, pid_polls = 0, old_len;
+	unsigned int mask, req_events = fi->poll_events;
+	struct fuse_pollhandle *notify_ph = NULL;
+	struct fuse_pollhandle *destroy_ph = NULL;
 	int err_code;
 
 	if (!fi->poll_events) {
@@ -890,50 +951,112 @@ void esdm_cuse_poll(fuse_req_t req, struct fuse_file_info *fi,
 		goto err;
 	}
 
+	if (!privileged)
+		req_events &= ~ESDM_POLL_WRITER;
+
 	/*
 	 * Check current status and return it if it complies with requested
 	 * status.
 	 */
 	esdm_cuse_get_pollmask(&mask);
-	esdm_cuse_set_pollmask(fi->poll_events, &mask);
+	esdm_cuse_set_pollmask(req_events, &mask);
 	fuse_reply_poll(req, mask);
 
+	if (!ph)
+		return;
+	if (!privileged || !req_events) {
+		fuse_pollhandle_destroy(ph);
+		return;
+	}
+
 	/* cleanup first, as we may have an interrupted poll/select */
-	mutex_w_lock(&esdm_cuse_ph_lock);
-	for (i = 0; i < ESDM_CUSE_MAX_PH; i++) {
-		if (esdm_cuse_polls[i].fh == fi->fh) {
-			if (esdm_cuse_polls[i].ph) {
-				fuse_pollhandle_destroy(esdm_cuse_polls[i].ph);
-			}
-			esdm_cuse_polls[i].fh = 0;
-			esdm_cuse_polls[i].ph = NULL;
-			esdm_cuse_polls[i].poll_events = 0;
-		}
+	while (true) {
+		struct fuse_pollhandle *stale_ph = NULL;
 
-		if (esdm_cuse_polls[i].ph)
-			continue;
+		mutex_w_lock(&esdm_cuse_ph_lock);
+		for (i = 0; i < esdm_cuse_polls_len; i++) {
+			if (esdm_cuse_polls[i].fh != fi->fh)
+				continue;
 
-		if (mask) {
-			fuse_notify_poll(ph);
-			fuse_pollhandle_destroy(ph);
+			stale_ph = esdm_cuse_polls[i].ph;
+			esdm_cuse_poll_reset_slot(&esdm_cuse_polls[i]);
 			break;
 		}
+		esdm_cuse_poll_compact();
+		mutex_w_unlock(&esdm_cuse_ph_lock);
+		if (!stale_ph)
+			break;
 
-		esdm_cuse_polls[i].fh = fi->fh;
-		esdm_cuse_polls[i].ph = ph;
-		esdm_cuse_polls[i].poll_events = fi->poll_events;
-		break;
+		fuse_pollhandle_destroy(stale_ph);
 	}
+
+	mutex_w_lock(&esdm_cuse_ph_lock);
+	free_slot = esdm_cuse_polls_cap;
+	for (i = 0; i < esdm_cuse_polls_len; i++) {
+		if (esdm_cuse_polls[i].ph && esdm_cuse_polls[i].uid == uid)
+			uid_polls++;
+		if (esdm_cuse_polls[i].ph && esdm_cuse_polls[i].pid == pid)
+			pid_polls++;
+		if (free_slot == esdm_cuse_polls_cap && !esdm_cuse_polls[i].ph)
+			free_slot = i;
+	}
+	if (free_slot == esdm_cuse_polls_cap &&
+	    esdm_cuse_polls_len < esdm_cuse_polls_cap)
+		free_slot = esdm_cuse_polls_len;
+
+	if (mask) {
+		notify_ph = ph;
+		goto out_unlock;
+	}
+
+	if (pid_polls >= ESDM_CUSE_MAX_POLL_PID) {
+		esdm_logger(LOGGER_WARN, LOGGER_C_CUSE,
+			    "Rejecting poll handle registration for pid %u after %u active handles\n",
+			    (unsigned int)pid,
+			    (unsigned int)ESDM_CUSE_MAX_POLL_PID);
+		destroy_ph = ph;
+		goto out_unlock;
+	}
+
+	if (uid_polls >= ESDM_CUSE_MAX_POLL_UID) {
+		esdm_logger(LOGGER_WARN, LOGGER_C_CUSE,
+			    "Rejecting poll handle registration for uid %u after %u active handles\n",
+			    (unsigned int)uid,
+			    (unsigned int)ESDM_CUSE_MAX_POLL_UID);
+		destroy_ph = ph;
+		goto out_unlock;
+	}
+
+	if (free_slot == esdm_cuse_polls_cap) {
+		old_len = esdm_cuse_polls_cap;
+		err_code = esdm_cuse_poll_grow();
+		if (err_code) {
+			esdm_logger(LOGGER_ERR, LOGGER_C_CUSE,
+				    "Extending poll handle array failed: %d\n",
+				    -err_code);
+			destroy_ph = ph;
+			goto out_unlock;
+		}
+		free_slot = old_len;
+	}
+
+	esdm_cuse_polls[free_slot].fh = fi->fh;
+	esdm_cuse_polls[free_slot].ph = ph;
+	esdm_cuse_polls[free_slot].poll_events = req_events;
+	esdm_cuse_polls[free_slot].uid = uid;
+	esdm_cuse_polls[free_slot].pid = pid;
+	if (esdm_cuse_polls_len <= free_slot)
+		esdm_cuse_polls_len = free_slot + 1;
+
+out_unlock:
+	esdm_cuse_poll_compact();
 	mutex_w_unlock(&esdm_cuse_ph_lock);
-
-	if (i == ESDM_CUSE_MAX_PH) {
-		/*
-		 * No free slot. ph was not stored.
-		 * Destroy, as callee is responsible for ph.
-		 */
-		fuse_pollhandle_destroy(ph);
+	if (notify_ph) {
+		fuse_notify_poll(notify_ph);
+		fuse_pollhandle_destroy(notify_ph);
+	} else if (destroy_ph) {
+		fuse_pollhandle_destroy(destroy_ph);
 	}
-
 	return;
 
 err:
@@ -943,24 +1066,25 @@ err:
 /* Poll checker handler executed in separate thread */
 static int esdm_cuse_poll_checker(void __unused *unused)
 {
-	unsigned int i;
+	size_t i;
 
 	thread_set_name(cuse_poll, 0);
 
 	/* Clean out the poll status */
-	for (i = 0; i < ESDM_CUSE_MAX_PH; i++) {
-		esdm_cuse_polls[i].fh = 0;
-		esdm_cuse_polls[i].ph = NULL;
-		esdm_cuse_polls[i].poll_events = 0;
-	}
+	mutex_w_lock(&esdm_cuse_ph_lock);
+	for (i = 0; i < esdm_cuse_polls_len; i++)
+		esdm_cuse_poll_reset_slot(&esdm_cuse_polls[i]);
+	esdm_cuse_poll_compact();
+	mutex_w_unlock(&esdm_cuse_ph_lock);
 	thread_wake_all(&esdm_cuse_poll_checker_wait);
 
 	while (!atomic_bool_read(&esdm_cuse_poll_thread_shutdown)) {
+		struct fuse_pollhandle *notify_ph = NULL;
 		unsigned int sysmask, mask;
 		bool sysmask_set = false;
 
 		mutex_w_lock(&esdm_cuse_ph_lock);
-		for (i = 0; i < ESDM_CUSE_MAX_PH; i++) {
+		for (i = 0; i < esdm_cuse_polls_len; i++) {
 			if (!esdm_cuse_polls[i].ph)
 				continue;
 
@@ -977,13 +1101,17 @@ static int esdm_cuse_poll_checker(void __unused *unused)
 			if (!mask)
 				continue;
 
-			fuse_notify_poll(esdm_cuse_polls[i].ph);
-			fuse_pollhandle_destroy(esdm_cuse_polls[i].ph);
-			esdm_cuse_polls[i].fh = 0;
-			esdm_cuse_polls[i].ph = NULL;
-			esdm_cuse_polls[i].poll_events = 0;
+			notify_ph = esdm_cuse_polls[i].ph;
+			esdm_cuse_poll_reset_slot(&esdm_cuse_polls[i]);
+			break;
 		}
+		esdm_cuse_poll_compact();
 		mutex_w_unlock(&esdm_cuse_ph_lock);
+		if (notify_ph) {
+			fuse_notify_poll(notify_ph);
+			fuse_pollhandle_destroy(notify_ph);
+			continue;
+		}
 		esdm_cuse_shm_status_down();
 	}
 
@@ -992,20 +1120,28 @@ static int esdm_cuse_poll_checker(void __unused *unused)
 
 void esdm_cuse_release(fuse_req_t req, struct fuse_file_info *fi)
 {
-	unsigned int i;
+	while (true) {
+		struct fuse_pollhandle *notify_ph = NULL;
+		size_t i;
 
-	mutex_w_lock(&esdm_cuse_ph_lock);
-	for (i = 0; i < ESDM_CUSE_MAX_PH; i++) {
-		if (esdm_cuse_polls[i].fh == fi->fh) {
-			fuse_notify_poll(esdm_cuse_polls[i].ph);
-			fuse_pollhandle_destroy(esdm_cuse_polls[i].ph);
+		mutex_w_lock(&esdm_cuse_ph_lock);
+		for (i = 0; i < esdm_cuse_polls_len; i++) {
+			if (esdm_cuse_polls[i].fh != fi->fh)
+				continue;
 
-			esdm_cuse_polls[i].fh = 0;
-			esdm_cuse_polls[i].ph = NULL;
-			esdm_cuse_polls[i].poll_events = 0;
+			notify_ph = esdm_cuse_polls[i].ph;
+			esdm_cuse_poll_reset_slot(&esdm_cuse_polls[i]);
+			break;
 		}
+		esdm_cuse_poll_compact();
+		mutex_w_unlock(&esdm_cuse_ph_lock);
+
+		if (!notify_ph)
+			break;
+
+		fuse_notify_poll(notify_ph);
+		fuse_pollhandle_destroy(notify_ph);
 	}
-	mutex_w_unlock(&esdm_cuse_ph_lock);
 
 	fuse_reply_err(req, 0);
 }
