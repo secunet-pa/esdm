@@ -59,6 +59,13 @@ if get_option('linux-devfiles').enabled()
 		link_with: esdm_common_static_lib,
 		)
 
+	poll_write_many_tester = executable(
+		'poll_write_many_tester',
+		[ cuse_tester_common, 'poll_write_many.c' ],
+		include_directories: include_dirs_server,
+		link_with: esdm_common_static_lib,
+		)
+
 	random_read_tester = executable(
 		'random_read_tester',
 		[ cuse_tester_common, 'random_read.c' ],
@@ -159,6 +166,14 @@ if get_option('linux-devfiles').enabled()
 		args : ['random' ],
 		is_parallel: false)
 	test('Poll writer FD /dev/urandom', poll_write_tester,
+		env: [ tester_cuse_env ],
+		args : ['urandom' ],
+		is_parallel: false)
+	test('Poll many writer FDs /dev/random', poll_write_many_tester,
+		env: [ tester_cuse_env ],
+		args : ['random' ],
+		is_parallel: false)
+	test('Poll many writer FDs /dev/urandom', poll_write_many_tester,
 		env: [ tester_cuse_env ],
 		args : ['urandom' ],
 		is_parallel: false)
