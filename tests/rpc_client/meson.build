@@ -44,6 +44,16 @@ if get_option('esdm-server').enabled()
 			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
 		)
 
+	if get_option('testmode').enabled()
+		rpc_read_timeout_reconnect_test = executable(
+				'rpc_read_timeout_reconnect_test',
+				[ 'rpc_read_timeout_reconnect_test.c' ],
+				include_directories: include_dirs_client,
+				dependencies: [ dependencies_client ],
+				link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
+			)
+	endif
+
 	rpc_status_test = executable(
 			'rpc_status_test',
 			[ esdm_tester_common, 'rpc_status_test.c' ],
@@ -92,6 +102,11 @@ if get_option('esdm-server').enabled()
 	test('RPC call get_seed_test', rpc_get_seed_test,
 		env: [ tester_esdm_env ],
 		is_parallel: false)
+
+	if get_option('testmode').enabled()
+		test('RPC read timeout reconnect test', rpc_read_timeout_reconnect_test,
+			is_parallel: false)
+	endif
 
 	test('RPC call status_test', rpc_status_test,
 		env: [ tester_esdm_env ],

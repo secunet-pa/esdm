@@ -58,6 +58,7 @@ struct esdm_rpc_client_connection {
 
 	/* per request data */
 	uint8_t buf[ESDM_RPC_MAX_MSG_SIZE];
+	uint32_t next_request_id;
 
 	/*
 	 * Used to track successfull reads from esdm-server.
