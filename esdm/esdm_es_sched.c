@@ -40,8 +40,9 @@ static int esdm_sched_entropy_fd = -1;
 static uint32_t esdm_sched_requested_bits_set = 0;
 static enum esdm_es_data_size esdm_sched_data_size = esdm_es_data_equal;
 /*
- * Serialises access to the kernel /dev/esdm_es fd and its per-fd state
- * (esdm_sched_requested_bits_set, esdm_sched_data_size). Held during the
+ * Serialises access to the kernel /dev/esdm_es fd, its per-fd state
+ * (esdm_sched_requested_bits_set, esdm_sched_data_size), and the scheduler
+ * buffer lifecycle (sched_buf_alloced / sched_buf). Held during the
  * configure-then-read pair in esdm_sched_get_sync so the async monitor
  * cannot race a consumer fallback.
  */
@@ -67,7 +68,6 @@ static void esdm_sched_finalize(void)
 {
 	mutex_lock(&sched_mutex);
 	esdm_sched_finalize_locked();
-	mutex_unlock(&sched_mutex);
 
 #if (ESDM_SCHED_ENTROPY_BLOCKS != 0)
 	if (sched_buf_alloced) {
@@ -75,6 +75,8 @@ static void esdm_sched_finalize(void)
 		sched_buf_alloced = false;
 	}
 #endif
+
+	mutex_unlock(&sched_mutex);
 }
 
 bool esdm_sched_enabled(void)
@@ -239,16 +241,20 @@ static int esdm_sched_initialize(void)
 
 	esdm_sched_entropy_fd = fd;
 
-	mutex_unlock(&sched_mutex);
-
 #if (ESDM_SCHED_ENTROPY_BLOCKS != 0)
 	if (sched_buf_alloced) {
 		esdm_es_buf_reset(&sched_buf);
-	} else if (esdm_es_buf_alloc(&sched_buf, ESDM_SCHED_ENTROPY_BLOCKS,
-				     "Scheduler") == 0) {
-		sched_buf_alloced = true;
+	} else {
+		esdm_test_sched_buf_alloc_pause();
+		if (esdm_es_buf_alloc(&sched_buf, ESDM_SCHED_ENTROPY_BLOCKS,
+				      "Scheduler") == 0) {
+			sched_buf_alloced = true;
+			esdm_test_sched_buf_alloc_count_inc();
+		}
 	}
 #endif
+
+	mutex_unlock(&sched_mutex);
 
 	esdm_es_add_entropy();
 

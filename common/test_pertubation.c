@@ -32,6 +32,8 @@
 
 uint32_t seed_entropy[7];
 atomic_t seed_entropy_ptr = ATOMIC_INIT(-1);
+static atomic_t sched_buf_alloc_count = ATOMIC_INIT(0);
+static atomic_t sched_buf_alloc_pause_us = ATOMIC_INIT(0);
 
 void esdm_test_seed_entropy(uint32_t ent)
 {
@@ -41,6 +43,37 @@ void esdm_test_seed_entropy(uint32_t ent)
 		return;
 
 	seed_entropy[idx] = ent;
+}
+
+void esdm_test_sched_buf_alloc_count_reset(void)
+{
+	atomic_set(&sched_buf_alloc_count, 0);
+}
+
+void esdm_test_sched_buf_alloc_count_inc(void)
+{
+	atomic_inc(&sched_buf_alloc_count);
+}
+
+uint32_t esdm_test_sched_buf_alloc_count_get(void)
+{
+	return (uint32_t)atomic_read(&sched_buf_alloc_count);
+}
+
+void esdm_test_sched_buf_alloc_pause_us_set(uint32_t pause_us)
+{
+	if (pause_us > 999999)
+		pause_us = 999999;
+
+	atomic_set(&sched_buf_alloc_pause_us, (int)pause_us);
+}
+
+void esdm_test_sched_buf_alloc_pause(void)
+{
+	int pause_us = atomic_read(&sched_buf_alloc_pause_us);
+
+	if (pause_us > 0)
+		usleep((useconds_t)pause_us);
 }
 
 /******************************************************************************/

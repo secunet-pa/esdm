@@ -38,6 +38,12 @@ extern uint32_t seed_entropy[];
 extern atomic_t seed_entropy_ptr;
 void esdm_test_seed_entropy(uint32_t ent);
 
+void esdm_test_sched_buf_alloc_count_reset(void);
+void esdm_test_sched_buf_alloc_count_inc(void);
+uint32_t esdm_test_sched_buf_alloc_count_get(void);
+void esdm_test_sched_buf_alloc_pause_us_set(uint32_t pause_us);
+void esdm_test_sched_buf_alloc_pause(void);
+
 void esdm_test_disable_fallback(int disable);
 int esdm_test_fallback_fd(int fd);
 
@@ -56,6 +62,24 @@ size_t esdm_test_shm_status_get_rpc_server_written(void);
 static inline void esdm_test_seed_entropy(uint32_t ent)
 {
 	(void)ent;
+}
+
+static inline void esdm_test_sched_buf_alloc_count_reset(void)
+{
+}
+static inline void esdm_test_sched_buf_alloc_count_inc(void)
+{
+}
+static inline uint32_t esdm_test_sched_buf_alloc_count_get(void)
+{
+	return 0;
+}
+static inline void esdm_test_sched_buf_alloc_pause_us_set(uint32_t pause_us)
+{
+	(void)pause_us;
+}
+static inline void esdm_test_sched_buf_alloc_pause(void)
+{
 }
 
 static inline void esdm_test_disable_fallback(int disable)
