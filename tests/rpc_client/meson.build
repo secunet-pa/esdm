@@ -52,6 +52,14 @@ if get_option('esdm-server').enabled()
 			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
 		)
 
+	rpc_read_interrupt_zeroize_len_test = executable(
+			'rpc_read_interrupt_zeroize_len_test',
+			[ 'rpc_read_interrupt_zeroize_len_test.c' ],
+			include_directories: include_dirs_client,
+			dependencies: [ dependencies_client ],
+			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
+		)
+
 	rpc_ent_lvl_test = executable(
 			'rpc_ent_lvl_test',
 			[ esdm_tester_common, 'rpc_ent_lvl.c' ],
@@ -95,6 +103,10 @@ if get_option('esdm-server').enabled()
 
 	test('RPC call status_test', rpc_status_test,
 		env: [ tester_esdm_env ],
+		is_parallel: false)
+
+	test('RPC client interrupted-read zeroize length',
+		rpc_read_interrupt_zeroize_len_test,
 		is_parallel: false)
 
 	test('RPC call ent_lvl_test', rpc_ent_lvl_test,

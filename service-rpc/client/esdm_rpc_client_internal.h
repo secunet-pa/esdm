@@ -69,6 +69,15 @@ struct esdm_rpc_client_connection {
 	struct timespec last_used;
 };
 
+static inline size_t esdm_rpc_client_zeroize_len(ssize_t received,
+						 size_t buflen)
+{
+	if (received <= 0)
+		return 0;
+
+	return ((size_t)received > buflen) ? buflen : (size_t)received;
+}
+
 /* Sleep time for poll operations */
 static const struct timespec esdm_client_poll_ts = { .tv_sec = 1,
 						     .tv_nsec = 0 };
