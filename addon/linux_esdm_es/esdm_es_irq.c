@@ -213,12 +213,13 @@ static bool esdm_irq_pool_extract_block(uint8_t *block, size_t partial_len,
 			list_add_tail(&seed_string_0->list, &seedlist);
 		} else { /* need to skip parts in the 'middle' of the event array */
 			u32 used_at_end = ESDM_DATA_NUM_VALUES - r_pos;
+			u32 chunk1 = min_t(u32, used_at_end, used_events);
 
 			drbg_string_fill(
 				seed_string_0,
 				(u8 *)(*per_cpu_ptr(&esdm_irq_array, cpu) +
 				       r_pos),
-				used_at_end * sizeof(u64));
+				chunk1 * sizeof(u64));
 			list_add_tail(&seed_string_0->list, &seedlist);
 
 			if (used_at_end < used_events) {
