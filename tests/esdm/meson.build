@@ -63,10 +63,20 @@ if get_option('esdm-server').enabled()
 		dependencies: dependencies_server,
 	)
 
+	thread_start_create_failure_test = executable(
+		'thread_start_create_failure_test',
+		[ 'thread_start_create_failure_test.c' ],
+		include_directories: include_dirs_server,
+		link_with: esdm_static_lib,
+		dependencies: dependencies_server,
+	)
+
 	test('ESDM API call esdm_status', esdm_status_test)
 	test('ESDM API call esdm_version', esdm_version_test)
 	test('ESDM API call esdm_get_random_bytes_full', esdm_get_random_bytes_full_test)
 	test('ESDM API call esdm_get_random_bytes', esdm_get_random_bytes_test)
+	test('Thread pool survives pthread_create failure', thread_start_create_failure_test,
+		is_parallel: false)
 	test('ESDM DRNG manager max w/o reseed - 1 DRNG', esdm_drng_mgr_max_wo_reseed_test,
 		args : [ '1' ],
 		is_parallel: false)

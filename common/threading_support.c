@@ -35,6 +35,7 @@
 #include "memset_secure.h"
 #include "mutex_w.h"
 #include "ret_checkers.h"
+#include "test_pertubation.h"
 #include "threading_support.h"
 #include "xoshiro_prng.h"
 #include "visibility.h"
@@ -269,6 +270,21 @@ static void *thread_worker(void *arg)
 	return NULL;
 }
 
+/*
+ * Creation failures happen while the caller still owns tctx->inuse. Only clear
+ * the fields set during thread_create and leave the mutex intact for the caller
+ * to unlock.
+ */
+static inline void thread_create_cleanup(struct thread_ctx *tctx)
+{
+	tctx->thread_num = 0;
+	tctx->data = NULL;
+	tctx->start_routine = NULL;
+	atomic_bool_set_false(&tctx->thread_pending);
+	tctx->scheduled = false;
+	tctx->ret_ancestor = 0;
+}
+
 /* Spawn a thread */
 static int thread_create(struct thread_ctx *tctx, unsigned int slot)
 {
@@ -278,8 +294,8 @@ static int thread_create(struct thread_ctx *tctx, unsigned int slot)
 	tctx->data = NULL;
 	atomic_bool_set_true(&tctx->thread_pending);
 
-	ret = -pthread_create(&tctx->thread_id, &pthread_attr, &thread_worker,
-			      tctx);
+	ret = -esdm_test_pthread_create(&tctx->thread_id, &pthread_attr,
+					thread_worker, tctx);
 	if (ret)
 		goto err;
 
@@ -290,7 +306,7 @@ static int thread_create(struct thread_ctx *tctx, unsigned int slot)
 	return 0;
 
 err:
-	thread_cleanup_full(tctx);
+	thread_create_cleanup(tctx);
 	return ret;
 }
 
@@ -384,8 +400,10 @@ static int thread_schedule(int (*start_routine)(void *), void *tdata,
 			if (!thread_dirty(j)) {
 				int ret = thread_create(&threads[j], j);
 
-				if (ret)
+				if (ret) {
+					mutex_w_unlock(&threads[j].inuse);
 					return ret;
+				}
 
 				esdm_logger(
 					LOGGER_VERBOSE, LOGGER_C_THREADING,

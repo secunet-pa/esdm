@@ -20,6 +20,7 @@
 #ifndef TEST_PERTUBATION_H
 #define TEST_PERTUBATION_H
 
+#include <pthread.h>
 #include <stdint.h>
 
 #include "config.h"
@@ -40,6 +41,9 @@ void esdm_test_seed_entropy(uint32_t ent);
 
 void esdm_test_disable_fallback(int disable);
 int esdm_test_fallback_fd(int fd);
+void esdm_test_fail_next_pthread_create(int err);
+int esdm_test_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+			     void *(*start_routine)(void *), void *arg);
 
 int esdm_test_shm_status_init(void);
 void esdm_test_shm_status_fini(void);
@@ -65,6 +69,17 @@ static inline void esdm_test_disable_fallback(int disable)
 static inline int esdm_test_fallback_fd(int fd)
 {
 	return fd;
+}
+static inline void esdm_test_fail_next_pthread_create(int err)
+{
+	(void)err;
+}
+static inline int esdm_test_pthread_create(pthread_t *thread,
+					   const pthread_attr_t *attr,
+					   void *(*start_routine)(void *),
+					   void *arg)
+{
+	return pthread_create(thread, attr, start_routine, arg);
 }
 
 static inline int esdm_test_shm_status_init(void)
