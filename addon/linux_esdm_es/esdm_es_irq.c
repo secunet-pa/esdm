@@ -79,6 +79,18 @@ void __init esdm_irq_es_init(bool highres_timer)
 	}
 }
 
+static void esdm_irq_reset_cpu(int cpu)
+{
+	u64 **irq_array_cpu = per_cpu_ptr(&esdm_irq_array, cpu);
+
+	smp_store_release(per_cpu_ptr(&esdm_irq_array_rp, cpu), 0);
+	smp_store_release(per_cpu_ptr(&esdm_irq_array_wp, cpu), 0);
+	if (*irq_array_cpu)
+		memzero_explicit(*irq_array_cpu,
+				 ESDM_DATA_NUM_VALUES * sizeof(u64));
+	*per_cpu_ptr(&esdm_irq_last_timestamp, cpu) = 0;
+}
+
 /*
  * Reset all per-CPU pools - reset entropy estimator and pool data
  * also called on halt/shutdown and vmfork
@@ -90,13 +102,8 @@ static void esdm_irq_reset(void)
 	/* Trigger GCD calculation anew. */
 	esdm_gcd_set(0);
 
-	for_each_online_cpu (cpu) {
-		smp_store_release(per_cpu_ptr(&esdm_irq_array_rp, cpu), 0);
-		smp_store_release(per_cpu_ptr(&esdm_irq_array_wp, cpu), 0);
-		memzero_explicit(*per_cpu_ptr(&esdm_irq_array, cpu),
-				 ESDM_DATA_NUM_VALUES * sizeof(u64));
-		*per_cpu_ptr(&esdm_irq_last_timestamp, cpu) = 0;
-	}
+	for_each_possible_cpu(cpu)
+		esdm_irq_reset_cpu(cpu);
 
 	/* keep DRBG state, as it will not output anything, until a reseed
 	 * as the counters were set to zero */
