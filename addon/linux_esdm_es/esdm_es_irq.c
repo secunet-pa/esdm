@@ -13,6 +13,7 @@
 #include <linux/esdm_irq.h>
 #include <linux/module.h>
 #include <linux/random.h>
+#include <linux/wait.h>
 
 #include "esdm_es_mgr_cb.h"
 #include "esdm_es_irq.h"
@@ -54,6 +55,14 @@ static DEFINE_PER_CPU(u32, esdm_irq_array_wp) = 0;
 /* two seed buffers, in case wp < rp, one if wp > rp */
 static DEFINE_PER_CPU(struct drbg_string, esdm_irq_seed_data_0);
 static DEFINE_PER_CPU(struct drbg_string, esdm_irq_seed_data_1);
+static DEFINE_MUTEX(esdm_es_irq_lock);
+static atomic_t esdm_es_irq_inflight = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(esdm_es_irq_inflight_wait);
+
+static bool esdm_es_irq_active(void);
+static bool esdm_es_irq_ready(void);
+static u32 __esdm_irq_avail_entropy(u32 requested_bits);
+static void esdm_es_irq_reset_workfn(struct work_struct *work);
 
 void __init esdm_irq_es_init(bool highres_timer)
 {
@@ -83,7 +92,7 @@ void __init esdm_irq_es_init(bool highres_timer)
  * Reset all per-CPU pools - reset entropy estimator and pool data
  * also called on halt/shutdown and vmfork
  */
-static void esdm_irq_reset(void)
+static void __esdm_irq_reset(void)
 {
 	int cpu;
 
@@ -102,6 +111,29 @@ static void esdm_irq_reset(void)
 	 * as the counters were set to zero */
 }
 
+static void esdm_es_irq_reset_workfn(struct work_struct *work)
+{
+	mutex_lock(&esdm_es_irq_lock);
+	if (esdm_es_irq_ready())
+		__esdm_irq_reset();
+	mutex_unlock(&esdm_es_irq_lock);
+}
+
+static DECLARE_WORK(esdm_es_irq_reset_work, esdm_es_irq_reset_workfn);
+
+static void esdm_irq_reset(void)
+{
+	if (in_atomic() || irqs_disabled()) {
+		schedule_work(&esdm_es_irq_reset_work);
+		return;
+	}
+
+	mutex_lock(&esdm_es_irq_lock);
+	if (esdm_es_irq_ready())
+		__esdm_irq_reset();
+	mutex_unlock(&esdm_es_irq_lock);
+}
+
 static u32 esdm_irq_avail_pool_size(void)
 {
 	u32 max_pool = ESDM_DATA_NUM_VALUES, max_size = 0;
@@ -114,7 +146,7 @@ static u32 esdm_irq_avail_pool_size(void)
 }
 
 /* Return entropy of unused IRQs present in all per-CPU pools. */
-static u32 esdm_irq_avail_entropy(u32 __unused)
+static u32 __esdm_irq_avail_entropy(u32 __unused)
 {
 	u32 events = 0;
 	u32 r_pos, w_pos;
@@ -141,6 +173,18 @@ static u32 esdm_irq_avail_entropy(u32 __unused)
 	}
 }
 
+static u32 esdm_irq_avail_entropy(u32 requested_bits)
+{
+	u32 entropy = 0;
+
+	mutex_lock(&esdm_es_irq_lock);
+	if (esdm_es_irq_ready())
+		entropy = __esdm_irq_avail_entropy(requested_bits);
+	mutex_unlock(&esdm_es_irq_lock);
+
+	return entropy;
+}
+
 /* process events and return one DRBG output block
  *
  * Length is capped with DRBG's security strength */
@@ -155,6 +199,9 @@ static bool esdm_irq_pool_extract_block(uint8_t *block, size_t partial_len,
 
 	/* init returned bits with 0, increase, if generate successful */
 	*returned_bits = 0;
+
+	if (unlikely(!READ_ONCE(esdm_irq_drbg_state)))
+		goto out;
 
 	if ((partial_len >> 3) >
 	    esdm_drbg_cb->drbg_sec_strength(esdm_irq_drbg_state)) {
@@ -306,30 +353,34 @@ out:
  */
 static void esdm_irq_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 {
-	const u32 esdm_security_strength =
-		esdm_drbg_cb->drbg_sec_strength(esdm_irq_drbg_state);
-	const u32 full_blocks =
-		esdm_full_blocks(requested_bits, esdm_security_strength);
+	u32 esdm_security_strength;
+	u32 full_blocks;
 	u32 done;
 
 	/* only set entropy, when generate was successful */
 	eb->e_bits = 0;
 
+	mutex_lock(&esdm_es_irq_lock);
+	if (!esdm_es_irq_ready())
+		goto out;
+
+	esdm_security_strength =
+		esdm_drbg_cb->drbg_sec_strength(esdm_irq_drbg_state);
+	full_blocks = esdm_full_blocks(requested_bits, esdm_security_strength);
+
 	/* Only deliver entropy when SP800-90B self test is completed */
-	if (!esdm_sp80090b_startup_complete_es(esdm_int_es_irq)) {
-		return;
-	}
+	if (!esdm_sp80090b_startup_complete_es(esdm_int_es_irq))
+		goto out;
 
 	/*
 	 * Only deliver, when at least all requested blocks are available, one compress osr for the
 	 * default case (no initialize with additional 64 Bit) is already counted in esdm_irq_avail_entropy()
 	 * add additional 64 bit in order to match 128 extra bit on full init
 	 */
-	if (esdm_irq_avail_entropy(0) <
+	if (__esdm_irq_avail_entropy(0) <
 	    full_blocks * esdm_security_strength +
-		    full_blocks * esdm_compress_osr()) {
-		return;
-	}
+		    full_blocks * esdm_compress_osr())
+		goto out;
 
 	done = 0;
 	while (done < requested_bits) {
@@ -349,7 +400,7 @@ static void esdm_irq_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 	eb->e_bits = requested_bits;
 
 out:
-	return;
+	mutex_unlock(&esdm_es_irq_lock);
 }
 
 static void esdm_irq_array_add(u64 data)
@@ -357,6 +408,9 @@ static void esdm_irq_array_add(u64 data)
 	u64 *irq_array = READ_ONCE(*this_cpu_ptr(&esdm_irq_array));
 	u32 w_pos = smp_load_acquire(this_cpu_ptr(&esdm_irq_array_wp));
 	u32 r_pos = READ_ONCE(*this_cpu_ptr(&esdm_irq_array_rp));
+
+	if (unlikely(!irq_array))
+		return;
 
 	// full?
 	if (((w_pos + 1) & ESDM_DATA_NUM_VALUES_MASK) == r_pos) {
@@ -415,12 +469,37 @@ static void esdm_time_process(void)
 /* Hot code path - Callback for interrupt handler */
 static void esdm_add_interrupt_randomness(int irq)
 {
+	atomic_inc(&esdm_es_irq_inflight);
+
+	if (unlikely(!esdm_es_irq_active() ||
+		     !READ_ONCE(esdm_irq_drbg_state) ||
+		     !READ_ONCE(*this_cpu_ptr(&esdm_irq_array))))
+		goto out;
+
 	esdm_time_process();
+
+out:
+	if (atomic_dec_and_test(&esdm_es_irq_inflight))
+		wake_up(&esdm_es_irq_inflight_wait);
 }
 
 static void esdm_irq_es_state(unsigned char *buf, size_t buflen)
 {
+	u32 entropy = 0;
+
 	/* Assume the esdm_drng_init lock is taken by caller */
+	mutex_lock(&esdm_es_irq_lock);
+	if (!esdm_es_irq_ready()) {
+		mutex_unlock(&esdm_es_irq_lock);
+		snprintf(buf, buflen,
+			 " IRQ entropy source state: initializing or unavailable\n"
+			 " High-resolution timer: %s\n",
+			 esdm_highres_timer() ? "true" : "false");
+		return;
+	}
+	entropy = __esdm_irq_avail_entropy(0);
+	mutex_unlock(&esdm_es_irq_lock);
+
 	snprintf(buf, buflen,
 		 " DRBG for operating entropy pool: %s\n"
 		 " Available entropy: %u\n"
@@ -430,7 +509,7 @@ static void esdm_irq_es_state(unsigned char *buf, size_t buflen)
 		 " FIPS mode enabled: %i\n"
 #endif /* CONFIG_CRYPTO_FIPS */
 		 " High-resolution timer: %s\n",
-		 esdm_drbg_cb->drbg_name(), esdm_irq_avail_entropy(0),
+		 esdm_drbg_cb->drbg_name(), entropy,
 		 ESDM_DATA_NUM_VALUES,
 		 esdm_sp80090b_compliant(esdm_int_es_irq) ? "SP800-90B" : "",
 #ifdef CONFIG_CRYPTO_FIPS
@@ -465,6 +544,37 @@ enum {
 };
 static atomic_t esdm_es_irq_init_state = ATOMIC_INIT(esdm_es_init_unused);
 
+static bool esdm_es_irq_active(void)
+{
+	return atomic_read(&esdm_es_irq_init_state) == esdm_es_init_registered;
+}
+
+static bool esdm_es_irq_ready(void)
+{
+	int cpu;
+
+	if (!esdm_es_irq_active() || !READ_ONCE(esdm_irq_drbg_state))
+		return false;
+
+	for_each_possible_cpu(cpu) {
+		if (!READ_ONCE(*per_cpu_ptr(&esdm_irq_array, cpu)))
+			return false;
+	}
+
+	return true;
+}
+
+bool esdm_es_irq_module_ready(void)
+{
+	bool ready;
+
+	mutex_lock(&esdm_es_irq_lock);
+	ready = esdm_es_irq_ready();
+	mutex_unlock(&esdm_es_irq_lock);
+
+	return ready;
+}
+
 static void esdm_es_irq_set_callbackfn(struct work_struct *work)
 {
 	int ret;
@@ -478,12 +588,13 @@ static void esdm_es_irq_set_callbackfn(struct work_struct *work)
 	do {
 		ret = wait_for_random_bytes();
 	} while (ret == -ERESTARTSYS);
-
-	if (atomic_xchg(&esdm_es_irq_init_state, esdm_es_init_registered) !=
-	    esdm_es_init_registering) {
-		atomic_set(&esdm_es_irq_init_state, esdm_es_init_unused);
-		return;
+	if (ret) {
+		pr_warn("wait_for_random_bytes failed: %d\n", ret);
+		goto err_state;
 	}
+
+	if (atomic_read(&esdm_es_irq_init_state) != esdm_es_init_registering)
+		goto err_state;
 
 	/* switch to XDRBG, if upstream in the kernel */
 	esdm_irq_drbg_state = esdm_drbg_cb->drbg_alloc(
@@ -491,6 +602,7 @@ static void esdm_es_irq_set_callbackfn(struct work_struct *work)
 		sizeof(esdm_irq_drbg_domain_separation) - 1);
 	if (!esdm_irq_drbg_state) {
 		pr_warn("could not alloc DRBG for post-processing\n");
+		ret = -ENOMEM;
 		goto err;
 	}
 
@@ -499,13 +611,22 @@ static void esdm_es_irq_set_callbackfn(struct work_struct *work)
 		u64 **irq_array_cpu = per_cpu_ptr(&esdm_irq_array, cpu);
 		*irq_array_cpu =
 			kmalloc(ESDM_DATA_NUM_VALUES * sizeof(u64), GFP_KERNEL);
-		if (!(*irq_array_cpu))
+		if (!(*irq_array_cpu)) {
+			ret = -ENOMEM;
 			goto free_arrays;
+		}
 	}
 
 	ret = esdm_irq_register(esdm_add_interrupt_randomness);
 	if (ret) {
 		pr_warn("cannot register ESDM IRQ ES\n");
+		goto free_arrays;
+	}
+
+	if (atomic_cmpxchg(&esdm_es_irq_init_state, esdm_es_init_registering,
+			   esdm_es_init_registered) != esdm_es_init_registering) {
+		esdm_irq_unregister(esdm_add_interrupt_randomness);
+		ret = -EAGAIN;
 		goto free_arrays;
 	}
 
@@ -526,6 +647,7 @@ err:
 		esdm_drbg_cb->drbg_dealloc(esdm_irq_drbg_state);
 		esdm_irq_drbg_state = NULL;
 	}
+err_state:
 	atomic_set(&esdm_es_irq_init_state, esdm_es_init_unused);
 }
 
@@ -546,21 +668,33 @@ int __init esdm_es_irq_module_init(void)
 	 * Move the actual work into a thread considering that it has the
 	 * potential to sleep for some unspecified amount of time.
 	 */
-	schedule_work(&esdm_es_irq_set_callback);
+	if (!schedule_work(&esdm_es_irq_set_callback)) {
+		atomic_set(&esdm_es_irq_init_state, esdm_es_init_unused);
+		return -EAGAIN;
+	}
+
 	return 0;
 }
 
 void esdm_es_irq_module_exit(void)
 {
 	int cpu;
+	int old_state;
 
-	if (atomic_read(&esdm_es_irq_init_state) == esdm_es_init_unused)
+	old_state = atomic_xchg(&esdm_es_irq_init_state,
+			       esdm_es_init_unregistering);
+	if (old_state == esdm_es_init_unused) {
+		atomic_set(&esdm_es_irq_init_state, esdm_es_init_unused);
 		return;
+	}
 
-	/* If we are in still in registering phase, do not process it */
-	if (atomic_xchg(&esdm_es_irq_init_state, esdm_es_init_unregistering) <
-	    esdm_es_init_registered)
+	cancel_work_sync(&esdm_es_irq_set_callback);
+	cancel_work_sync(&esdm_es_irq_reset_work);
+
+	if (old_state < esdm_es_init_registered) {
+		atomic_set(&esdm_es_irq_init_state, esdm_es_init_unused);
 		return;
+	}
 
 	pr_warn("Unloading the ESDM IRQ ES works only on a best effort basis for "
 		"development purposes!\n");
@@ -568,10 +702,12 @@ void esdm_es_irq_module_exit(void)
 	/* we cannot really guarantee, that this is enough on SMP systems without
 	 * adding global locks, which are hindering performance 99% of the time.
 	 * -> ONLY UNLOAD FOR DEBUGGING and DEVELOPMENT PURPOSES <- */
-	local_bh_disable();
 	esdm_irq_unregister(esdm_add_interrupt_randomness);
-	local_bh_enable();
 
+	wait_event(esdm_es_irq_inflight_wait,
+		   !atomic_read(&esdm_es_irq_inflight));
+
+	mutex_lock(&esdm_es_irq_lock);
 	if (esdm_irq_drbg_state) {
 		esdm_drbg_cb->drbg_dealloc(esdm_irq_drbg_state);
 		esdm_irq_drbg_state = NULL;
@@ -579,14 +715,13 @@ void esdm_es_irq_module_exit(void)
 		pr_warn("ESDM IRQ ES DRBG state was never registered!\n");
 	}
 
-	esdm_irq_reset();
-
 	for_each_possible_cpu(cpu)
 	{
 		u64 **irq_array_cpu = per_cpu_ptr(&esdm_irq_array, cpu);
 		kfree_sensitive(*irq_array_cpu);
 		*irq_array_cpu = NULL;
 	}
+	mutex_unlock(&esdm_es_irq_lock);
 
 	pr_info("ESDM IRQ ES unregistered\n");
 

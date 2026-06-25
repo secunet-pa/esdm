@@ -31,6 +31,9 @@ int esdm_es_mgr_irq_ioctl(unsigned int cmd, unsigned long arg)
 	int ret = 0;
 	void __user *argp = (void __user *)arg;
 
+	if (!esdm_es_irq_module_ready())
+		return -EAGAIN;
+
 	switch (cmd) {
 	case ESDM_IRQ_AVAIL_ENTROPY:
 		data = esdm_avail_entropy_irq(esdm_requested_irq_bits);

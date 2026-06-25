@@ -51,6 +51,7 @@ config ESDM_RUNTIME_ES_CONFIG
 /******************************************************************************/
 
 int __init esdm_es_irq_module_init(void);
+bool esdm_es_irq_module_ready(void);
 
 extern struct esdm_es_cb esdm_es_irq;
 
