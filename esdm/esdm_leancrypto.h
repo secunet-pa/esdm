@@ -25,7 +25,6 @@ extern "C" {
 #endif
 
 extern const struct esdm_hash_cb esdm_leancrypto_hash_cb;
-extern const struct esdm_drng_cb esdm_leancrypto_drbg_cb;
 
 #ifdef __cplusplus
 }

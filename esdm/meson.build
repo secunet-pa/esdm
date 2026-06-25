@@ -80,7 +80,7 @@ elif get_option('crypto_backend') == 'gnutls'
 	esdm_src += files([ 'esdm_gnutls.c' ])
 	dependencies_esdm_lib += [ gnutls_dep ]
 elif get_option('crypto_backend') == 'leancrypto'
-	esdm_src += files([ 'esdm_leancrypto.c' ])
+	esdm_src += files([ 'esdm_leancrypto.c', 'esdm_builtin_chacha20.c' ])
 	dependencies_esdm_lib += [ leancrypto_dep ]
 elif get_option('crypto_backend') == 'openssl'
 	esdm_src += files([ 'esdm_openssl.c' ])
