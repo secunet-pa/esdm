@@ -83,9 +83,6 @@ struct esdm_rpcs_connection {
 	uint32_t request_id;
 	struct timespec last_used;
 
-	/* per request data */
-	uint8_t buf[ESDM_RPC_MAX_MSG_SIZE];
-
 	/* list handling for cleanup */
 	TAILQ_ENTRY(esdm_rpcs_connection) tailq;
 };
@@ -113,7 +110,11 @@ static atomic_t esdm_rpc_init_state =
 	ATOMIC_INIT(esdm_rpcs_state_uninitialized);
 static DECLARE_WAIT_QUEUE(esdm_rpc_thread_init_wait);
 
+#define ESDM_RPCS_MAX_CONNECTIONS_PER_WORKER 1024U
+#define ESDM_RPCS_MAX_UNPRIV_CONNECTIONS 1024U
+
 static atomic_t server_exit = ATOMIC_INIT(0);
+static atomic_t esdm_rpcs_unpriv_connections = ATOMIC_INIT(0);
 
 /* Remove a potentially left-over old Unix Domain socket. */
 static void esdm_rpcs_stale_socket(const char *path, struct sockaddr *addr,
@@ -163,6 +164,37 @@ static void esdm_rpcs_stale_socket(const char *path, struct sockaddr *addr,
 			return;
 	}
 	unlink(path);
+}
+
+static bool esdm_rpcs_reserve_connection(struct esdm_rpcs *proto)
+{
+	if (proto == NULL || proto->privileged)
+		return true;
+
+	if (atomic_inc(&esdm_rpcs_unpriv_connections) >
+	    (int)ESDM_RPCS_MAX_UNPRIV_CONNECTIONS) {
+		atomic_dec(&esdm_rpcs_unpriv_connections);
+		return false;
+	}
+
+	return true;
+}
+
+static void esdm_rpcs_release_connection(struct esdm_rpcs *proto)
+{
+	if (proto == NULL || proto->privileged)
+		return;
+
+	atomic_dec(&esdm_rpcs_unpriv_connections);
+}
+
+static void esdm_rpcs_zero_free(uint8_t *buf, size_t len)
+{
+	if (buf == NULL)
+		return;
+
+	memset_secure(buf, 0, len);
+	free(buf);
 }
 
 /* Write data into an RPC connection. */
@@ -255,7 +287,9 @@ static int esdm_rpcs_pack_internal(const ProtobufCMessage *message,
 #define ESDM_RPCS_BUF_WRITE_HEADER_SZ (sizeof(struct esdm_rpc_proto_sc_header))
 
 	size_t message_length;
-	int ret;
+	size_t response_length = 0;
+	int ret = 0;
+	uint8_t *buf = NULL;
 	struct esdm_rpc_proto_sc_header *sc_header;
 	struct esdm_rpc_write_data_buf tmp = {
 		.dst_written = 0,
@@ -271,19 +305,13 @@ static int esdm_rpcs_pack_internal(const ProtobufCMessage *message,
 		return -EFAULT;
 	}
 
-	if (message_length + ESDM_RPCS_BUF_WRITE_HEADER_SZ >
-	    sizeof(rpc_conn->buf)) {
-		esdm_logger(
-			LOGGER_ERR, LOGGER_C_RPC,
-			"Message too large for connection buffer: %zu > %zu\n",
-			message_length + ESDM_RPCS_BUF_WRITE_HEADER_SZ,
-			sizeof(rpc_conn->buf));
-		return -EOVERFLOW;
-	}
+	response_length = ESDM_RPCS_BUF_WRITE_HEADER_SZ + message_length;
+	buf = calloc(1, response_length);
+	CKNULL(buf, -ENOMEM);
 
-	tmp.dst_buf = (rpc_conn->buf + ESDM_RPCS_BUF_WRITE_HEADER_SZ);
+	tmp.dst_buf = (buf + ESDM_RPCS_BUF_WRITE_HEADER_SZ);
 
-	sc_header = (struct esdm_rpc_proto_sc_header *)rpc_conn->buf;
+	sc_header = (struct esdm_rpc_proto_sc_header *)buf;
 	sc_header->status_code = le_bswap32(PROTOBUF_C_RPC_STATUS_CODE_SUCCESS);
 	sc_header->method_index = le_bswap32(rpc_conn->method_index);
 	sc_header->message_length = le_bswap32(message_length);
@@ -304,9 +332,7 @@ static int esdm_rpcs_pack_internal(const ProtobufCMessage *message,
 	}
 
 	/* this message is also printed when the client closed early, don't spam logs */
-	ret = esdm_rpcs_write_data(rpc_conn, rpc_conn->buf,
-				   ESDM_RPCS_BUF_WRITE_HEADER_SZ +
-					   message_length);
+	ret = esdm_rpcs_write_data(rpc_conn, buf, response_length);
 	if (ret != 0) {
 		esdm_logger(LOGGER_DEBUG, LOGGER_C_RPC,
 			    "Submission of message data failed with error %d\n",
@@ -322,8 +348,7 @@ out:
 	 * and clear data from ESDM in your application or patch
 	 * ESDM to include a cryptographic tunnel to your application.
 	 */
-	memset_secure(rpc_conn->buf, 0,
-		      ESDM_RPCS_BUF_WRITE_HEADER_SZ + message_length);
+	esdm_rpcs_zero_free(buf, response_length);
 
 	return ret;
 }
@@ -424,37 +449,43 @@ out:
 /* Read data from the RPC connection into a local buffer. */
 static int esdm_rpcs_read(struct esdm_rpcs_connection *rpc_conn)
 {
-	ssize_t received;
+	ssize_t received = 0;
+	ssize_t packet_length;
+	size_t request_length = 0;
+	uint8_t header_buf[sizeof(struct esdm_rpc_proto_cs_header)];
+	struct esdm_rpc_proto_cs *received_data = NULL;
+	struct esdm_rpc_proto_cs_header *header;
 	int ret = 0;
 
 	if (rpc_conn->child_fd < 0)
 		return -EINVAL;
 
 	/*
-	 * The client uses SOCK_SEQPACKET which ensures that always the
-	 * full message is submitted in one send operation. Therefore,
-	 * short-reads cannot occur here and can be ignored.
+	 * First inspect the pending SEQPACKET payload without consuming it.
+	 * MSG_TRUNC returns the full packet length even though only the
+	 * fixed-size header buffer is copied.
 	 */
-	received =
-		read(rpc_conn->child_fd, rpc_conn->buf, sizeof(rpc_conn->buf));
-	if (received < 0) {
+	packet_length = recv(rpc_conn->child_fd, header_buf, sizeof(header_buf),
+			     MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+	if (packet_length < 0) {
 		ret = -errno;
 		goto out;
 	}
 
-	clock_gettime(CLOCK_MONOTONIC, &rpc_conn->last_used);
-
-	esdm_logger(LOGGER_DEBUG, LOGGER_C_ANY, "Read %zd bytes\n", received);
-
 	/* We insist on having at least a header received. */
-	if (received < (ssize_t)sizeof(struct esdm_rpc_proto_cs_header)) {
+	if (packet_length < (ssize_t)sizeof(header_buf)) {
 		ret = -EINVAL;
 		goto out;
 	}
 
-	/* Header is received, analyze it. */
-	struct esdm_rpc_proto_cs_header *header =
-		(struct esdm_rpc_proto_cs_header *)rpc_conn->buf;
+	if (packet_length >
+	    (ssize_t)(sizeof(struct esdm_rpc_proto_cs_header) +
+		      ESDM_RPC_MAX_INTERNAL_MSG_SIZE)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	header = (struct esdm_rpc_proto_cs_header *)header_buf;
 
 	/* Convert incoming data to LE */
 	header->message_length = le_bswap32(header->message_length);
@@ -477,25 +508,45 @@ static int esdm_rpcs_read(struct esdm_rpcs_connection *rpc_conn)
 		goto out;
 	}
 
-	/* Is data received to small? */
-	if (received < (ssize_t)(sizeof(struct esdm_rpc_proto_cs_header) +
-				 header->message_length)) {
+	request_length = sizeof(*header) + header->message_length;
+	if (packet_length != (ssize_t)request_length) {
 		ret = -EINVAL;
 		goto out;
 	}
+
+	received_data = calloc(1, request_length);
+	CKNULL(received_data, -ENOMEM);
+
+	/* Now consume the validated packet into an exact-size request buffer. */
+	received = recv(rpc_conn->child_fd, received_data, request_length,
+			MSG_DONTWAIT);
+	if (received < 0) {
+		ret = -errno;
+		goto out;
+	}
+	if ((size_t)received != request_length) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &rpc_conn->last_used);
+
+	esdm_logger(LOGGER_DEBUG, LOGGER_C_ANY, "Read %zd bytes\n", received);
+
+	header = &received_data->header;
+	header->message_length = le_bswap32(header->message_length);
+	header->method_index = le_bswap32(header->method_index);
+	header->request_id = le_bswap32(header->request_id);
 
 	/*
 	 * We now have a filled buffer that has a header and received
 	 * as much data as the header defined. We also start the
 	 * processing of data and the subsequent submission of the answer here.
 	 */
-	CKINT(esdm_rpcs_unpack(rpc_conn,
-			       (struct esdm_rpc_proto_cs *)rpc_conn->buf));
+	CKINT(esdm_rpcs_unpack(rpc_conn, received_data));
 
 out:
-	if (received > 0) {
-		memset_secure(rpc_conn->buf, 0, (size_t)received);
-	}
+	esdm_rpcs_zero_free((uint8_t *)received_data, request_length);
 	return ret;
 }
 
@@ -508,7 +559,7 @@ static void esdm_rpcs_release_conn(struct esdm_rpcs_connection *rpc_conn)
 		close(rpc_conn->child_fd);
 		rpc_conn->child_fd = -1;
 	}
-	memset_secure(rpc_conn->buf, 0, sizeof(rpc_conn->buf));
+	esdm_rpcs_release_connection(rpc_conn->proto);
 	free(rpc_conn);
 }
 
@@ -534,7 +585,7 @@ static int esdm_rpcs_handler(void *args)
 	struct esdm_rpcs_connection *tmp2;
 #define ESDM_RPCS_MAX_EVENTS 512
 	struct epoll_event events[ESDM_RPCS_MAX_EVENTS];
-	const size_t max_connections = 1024;
+	const size_t max_connections = ESDM_RPCS_MAX_CONNECTIONS_PER_WORKER;
 	size_t num_connections = 0;
 	int epfd = -1;
 	int tfd = -1;
@@ -671,6 +722,14 @@ static int esdm_rpcs_handler(void *args)
 				if (accepted_fd < 0) {
 					continue;
 				}
+				if (!esdm_rpcs_reserve_connection(thread->proto)) {
+					esdm_logger(
+						LOGGER_WARN, LOGGER_C_RPC,
+						"Rejecting client FD %d due to global unprivileged connection limit\n",
+						accepted_fd);
+					close(accepted_fd);
+					continue;
+				}
 				rpc_conn = calloc(
 					1, sizeof(struct esdm_rpcs_connection));
 				/*
@@ -681,6 +740,7 @@ static int esdm_rpcs_handler(void *args)
 					esdm_logger(
 						LOGGER_ERR, LOGGER_C_RPC,
 						"Unable to alloc client conn\n");
+					esdm_rpcs_release_connection(thread->proto);
 					close(accepted_fd);
 					continue;
 				}
@@ -702,6 +762,7 @@ static int esdm_rpcs_handler(void *args)
 							"Unable to add client FD %d to epoll: %s\n",
 							accepted_fd,
 							strerror(errno));
+						esdm_rpcs_release_connection(thread->proto);
 						free(rpc_conn);
 						close(accepted_fd);
 						continue;
@@ -711,6 +772,9 @@ static int esdm_rpcs_handler(void *args)
 							LOGGER_C_RPC,
 							"Unable to add client FD %d to epoll, exiting worker\n",
 							accepted_fd);
+						esdm_rpcs_release_connection(thread->proto);
+						free(rpc_conn);
+						close(accepted_fd);
 						ret = -errno;
 						goto out;
 					}
