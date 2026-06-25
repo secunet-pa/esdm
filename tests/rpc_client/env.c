@@ -120,3 +120,8 @@ void env_kill_server(void)
 	server_pid = 0;
 	nanosleep(&ts, NULL);
 }
+
+pid_t env_get_server_pid(void)
+{
+	return server_pid;
+}

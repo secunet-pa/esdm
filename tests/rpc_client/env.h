@@ -20,6 +20,8 @@
 #ifndef ENV_H
 #define ENV_H
 
+#include <sys/types.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,6 +29,7 @@ extern "C" {
 void env_fini(void);
 int env_init(void);
 void env_kill_server(void);
+pid_t env_get_server_pid(void);
 
 #ifdef __cplusplus
 }
