@@ -84,54 +84,28 @@ static void esdm_cuse_shm_status_close_shm(void)
 static int esdm_cuse_shm_status_create_shm(void)
 {
 	int esdm_cuse_shmid = -1;
-	int errsv, create_shm;
+	int errsv, ret;
 	void *tmp;
 
 	key_t key = esdm_ftok(ESDM_SHM_NAME, ESDM_SHM_STATUS);
 
 	esdm_cuse_shmid = shmget(key, sizeof(struct esdm_shm_status),
 				 S_IRUSR | S_IRGRP | S_IROTH);
-	create_shm = (errno == ENOENT) ? 1 : 0;
-
-	/* Check whether the SHM segment is stale */
-	if (esdm_cuse_shmid >= 0) {
-		struct shmid_ds buf;
-
-		if (shmctl(esdm_cuse_shmid, IPC_STAT, &buf) < 0) {
-			errsv = errno;
-			esdm_cuse_shm_status_close_shm();
-			if (esdm_cuse_shmid >= 0) {
-				shmctl(esdm_cuse_shmid, IPC_RMID, NULL);
-			}
-			return -errsv;
-		}
-
-		/* SHM exists, but has no attachments -> stale */
-		if (buf.shm_nattch == 0) {
-			esdm_cuse_shm_status_close_shm();
-			if (esdm_cuse_shmid >= 0) {
-				shmctl(esdm_cuse_shmid, IPC_RMID, NULL);
-				esdm_cuse_shmid = -1;
-				create_shm = 1;
-			}
-		}
+	if (esdm_cuse_shmid < 0) {
+		errsv = errno;
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "ESDM shared memory segment attachment failed: %s\n",
+			    strerror(errsv));
+		return -errsv;
 	}
 
-	if (esdm_cuse_shmid < 0) {
-		if (create_shm) {
-			esdm_cuse_shmid =
-				shmget(key, sizeof(struct esdm_shm_status),
-				       IPC_CREAT | S_IRUSR | S_IWUSR | S_IRGRP |
-					       S_IROTH);
-			if (esdm_cuse_shmid < 0) {
-				errsv = errno;
-				esdm_logger(
-					LOGGER_ERR, LOGGER_C_ANY,
-					"ESDM shared memory segment creation failed: %s\n",
-					strerror(errsv));
-				return -errsv;
-			}
-		}
+	ret = esdm_validate_sysv_shm(esdm_cuse_shmid,
+				     sizeof(struct esdm_shm_status),
+				     esdm_ipc_expected_uid());
+	if (ret) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_CUSE,
+			    "Existing ESDM shared memory segment rejected\n");
+		return ret;
 	}
 
 	tmp = shmat(esdm_cuse_shmid, NULL, 0);
@@ -194,22 +168,23 @@ static void esdm_cuse_shm_status_close_sem(void)
 
 static int esdm_cuse_shm_status_create_sem(void)
 {
-	int errsv;
+	int errsv, ret;
 
 	if (!esdm_sem_name)
 		return -EFAULT;
 
-	esdm_cuse_semid = sem_open(esdm_sem_name, O_CREAT | O_EXCL, 0644, 0);
-	if (esdm_cuse_semid == SEM_FAILED) {
-		if (errno == EEXIST) {
-			esdm_cuse_semid =
-				sem_open(esdm_sem_name, O_CREAT, 0644, 0);
-			if (esdm_cuse_semid == SEM_FAILED)
-				goto err;
-		} else {
-			goto err;
-		}
+	ret = esdm_validate_named_semaphore(esdm_sem_name,
+				     esdm_ipc_expected_uid());
+	if (ret) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_CUSE,
+			    "Existing ESDM semaphore %s rejected\n",
+			    esdm_sem_name);
+		return ret;
 	}
+
+	esdm_cuse_semid = sem_open(esdm_sem_name, 0);
+	if (esdm_cuse_semid == SEM_FAILED)
+		goto err;
 
 	esdm_logger(LOGGER_DEBUG, LOGGER_C_CUSE,
 		    "ESDM change indicator semaphore initialized\n");

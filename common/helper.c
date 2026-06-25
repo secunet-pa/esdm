@@ -20,6 +20,7 @@
 #include "config.h"
 
 #include "arch.h"
+#include "helper.h"
 
 #ifdef ESDM_MEMORY_DEBUG
 #include <malloc.h>
@@ -27,12 +28,82 @@
 #endif
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "math_helper.h"
+
+uid_t esdm_ipc_expected_uid(void)
+{
+#ifdef ESDM_TESTMODE
+	return geteuid();
+#else
+	return 0;
+#endif
+}
+
+int esdm_validate_named_semaphore(const char *semname, uid_t expected_uid)
+{
+	char path[PATH_MAX];
+	struct stat statbuf;
+	const char *name = semname;
+	int ret;
+
+	if (!name)
+		return -EINVAL;
+
+	while (*name == '/')
+		name++;
+
+	if (!*name)
+		return -EINVAL;
+
+	ret = snprintf(path, sizeof(path), "/dev/shm/sem.%s", name);
+	if (ret < 0 || (size_t)ret >= sizeof(path))
+		return -ENAMETOOLONG;
+
+	if (lstat(path, &statbuf) < 0)
+		return -errno;
+
+	if (!S_ISREG(statbuf.st_mode))
+		return -EPERM;
+
+	if (statbuf.st_uid != expected_uid)
+		return -EPERM;
+
+	if (statbuf.st_mode & (S_IWGRP | S_IWOTH))
+		return -EPERM;
+
+	return 0;
+}
+
+int esdm_validate_sysv_shm(int shmid, size_t min_size, uid_t expected_uid)
+{
+	struct shmid_ds statbuf;
+
+	if (shmid < 0)
+		return -EINVAL;
+
+	if (shmctl(shmid, IPC_STAT, &statbuf) < 0)
+		return -errno;
+
+	if (statbuf.shm_perm.uid != expected_uid ||
+	    statbuf.shm_perm.cuid != expected_uid)
+		return -EPERM;
+
+	if (statbuf.shm_perm.mode & (S_IWGRP | S_IWOTH))
+		return -EPERM;
+
+	if (statbuf.shm_segsz < min_size)
+		return -EINVAL;
+
+	return 0;
+}
 
 uint32_t esdm_online_nodes(void)
 {

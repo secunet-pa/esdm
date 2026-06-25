@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/shm.h>
+#include <unistd.h>
 
 #include "esdm.h"
 #include "esdm_config.h"
@@ -216,20 +217,28 @@ static void esdm_shm_status_delete_sem(void)
 static int esdm_shm_status_create_sem(const char *semname, sem_t **sem)
 {
 	sem_t *tmp;
-	int errsv;
+	int errsv, ret;
+	uid_t expected_uid = geteuid();
 
 	tmp = sem_open(semname, O_CREAT | O_EXCL, 0644, 0);
 	if (tmp == SEM_FAILED) {
-		if (errno == EEXIST) {
-			tmp = sem_open(semname, O_CREAT, 0644, 0);
-			if (tmp == SEM_FAILED)
-				goto err;
-
-			/* Re-synchronize */
-			sem_post(tmp);
-		} else {
+		if (errno != EEXIST)
 			goto err;
+
+		ret = esdm_validate_named_semaphore(semname, expected_uid);
+		if (ret) {
+			esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+				    "Existing ESDM semaphore %s rejected\n",
+				    semname);
+			return ret;
 		}
+
+		tmp = sem_open(semname, 0);
+		if (tmp == SEM_FAILED)
+			goto err;
+
+		/* Re-synchronize */
+		sem_post(tmp);
 	}
 
 	esdm_logger(LOGGER_DEBUG, LOGGER_C_ANY,
@@ -270,48 +279,62 @@ static void esdm_shm_status_delete_shm(void)
 
 static int esdm_shm_status_create_shm(void)
 {
-	int errsv;
+	int errsv, ret;
 	void *tmp;
 	key_t key = esdm_ftok(ESDM_SHM_NAME, ESDM_SHM_STATUS);
+	uid_t expected_uid = geteuid();
 
 	esdm_shmid = shmget(key, sizeof(struct esdm_shm_status),
-			    S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-	errsv = errno;
+			    IPC_CREAT | IPC_EXCL | S_IRUSR | S_IWUSR |
+				    S_IRGRP | S_IROTH);
+	if (esdm_shmid < 0) {
+		errsv = errno;
+		if (errsv != EEXIST)
+			goto err;
 
-	/* If we received EINVAL, the memory is too small, force a deletion. */
-	if (esdm_shmid < 0 && errsv == EINVAL) {
-		/* Try to get it with smallest size possible. */
-		esdm_shmid =
-			shmget(key, 1, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+		esdm_shmid = shmget(key, sizeof(struct esdm_shm_status),
+				    S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 		if (esdm_shmid >= 0) {
+			ret = esdm_validate_sysv_shm(
+				esdm_shmid,
+				sizeof(struct esdm_shm_status),
+				expected_uid);
+			if (ret) {
+				esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+					    "Existing ESDM shared memory segment rejected\n");
+				return ret;
+			}
+		} else if (errno == EINVAL) {
+			esdm_shmid =
+				shmget(key, 1, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+			if (esdm_shmid < 0)
+				goto err;
+
+			ret = esdm_validate_sysv_shm(esdm_shmid, 1, expected_uid);
+			if (ret) {
+				esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+					    "Existing ESDM shared memory segment rejected\n");
+				return ret;
+			}
+
 			if (shmctl(esdm_shmid, IPC_RMID, NULL) < 0) {
+				errsv = errno;
 				esdm_logger(
 					LOGGER_ERR, LOGGER_C_SERVER,
 					"ESDM shared memory segment cannot be deleted: %s\n",
-					strerror(errno));
-			} else {
-				esdm_logger(
-					LOGGER_DEBUG, LOGGER_C_SERVER,
-					"ESDM shared memory segment deleted\n");
-
-				/* Create SHM with the next code block. */
-				esdm_shmid = -1;
+					strerror(errsv));
+				return -errsv;
 			}
-		}
-	}
 
-	/* Create the SHM segment. */
-	if (esdm_shmid < 0) {
-		esdm_shmid = shmget(key, sizeof(struct esdm_shm_status),
-				    IPC_CREAT | S_IRUSR | S_IWUSR | S_IRGRP |
-					    S_IROTH);
-		if (esdm_shmid < 0) {
-			errsv = errno;
-			esdm_logger(
-				LOGGER_ERR, LOGGER_C_ANY,
-				"ESDM shared memory segment creation failed: %s\n",
-				strerror(errsv));
-			return -errsv;
+			esdm_logger(LOGGER_DEBUG, LOGGER_C_SERVER,
+				    "ESDM shared memory segment deleted\n");
+			esdm_shmid = shmget(key, sizeof(struct esdm_shm_status),
+					    IPC_CREAT | IPC_EXCL | S_IRUSR |
+						    S_IWUSR | S_IRGRP | S_IROTH);
+			if (esdm_shmid < 0)
+				goto err;
+		} else {
+			goto err;
 		}
 	}
 
@@ -332,6 +355,13 @@ static int esdm_shm_status_create_shm(void)
 		    "ESDM shared memory segment initialized\n");
 
 	return 0;
+
+err:
+	errsv = errno;
+	esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+		    "ESDM shared memory segment creation failed: %s\n",
+		    strerror(errsv));
+	return -errsv;
 }
 
 int esdm_shm_status_init(void)
