@@ -43,7 +43,6 @@ struct esdm_apt {
 	atomic_t apt_trigger;
 	u16 cutoff;
 	u16 cutoff_permanent;
-	bool apt_base_set; /* Is APT base set? */
 };
 
 /* Health data collected for one entropy source */
@@ -64,7 +63,6 @@ struct esdm_health_es_state {
 	x.rct.rct_count = ATOMIC_INIT(0), x.apt.apt_count = ATOMIC_INIT(0),    \
 	x.apt.apt_base = ATOMIC_INIT(-1),                                      \
 	x.apt.apt_trigger = ATOMIC_INIT(ESDM_APT_WINDOW_SIZE),                 \
-	x.apt.apt_base_set = false,                                            \
 	x.sp80090b_startup_blocks = ATOMIC_INIT(ESDM_SP80090B_STARTUP_BLOCKS), \
 	x.sp80090b_startup_done = false,
 
@@ -305,6 +303,7 @@ static void esdm_sp80090b_runtime_failure(struct esdm_health *health,
 static void esdm_rct_reset(struct esdm_rct *rct);
 static void esdm_apt_reset(struct esdm_apt *apt, unsigned int time_masked);
 static void esdm_apt_restart(struct esdm_apt *apt);
+static void esdm_apt_reinit(struct esdm_apt *apt);
 static void esdm_sp80090b_permanent_failure(struct esdm_health *health,
 					    enum esdm_internal_es es)
 {
@@ -322,14 +321,15 @@ static void esdm_sp80090b_permanent_failure(struct esdm_health *health,
 	esdm_sp80090b_runtime_failure(health, es);
 
 	esdm_rct_reset(rct);
-	esdm_apt_reset(apt, 0);
-	esdm_apt_restart(apt);
+	esdm_apt_reinit(apt);
 }
 
 static void esdm_sp80090b_failure(struct esdm_health *health,
 				  enum esdm_internal_es es)
 {
 	struct esdm_health_es_state *es_state = &health->es_state[es];
+	struct esdm_apt *apt = &es_state->apt;
+	struct esdm_rct *rct = &es_state->rct;
 
 	if (es_state->sp80090b_startup_done) {
 		pr_err("SP800-90B runtime health test failure for internal entropy source %u - invalidating all existing entropy and initiate SP800-90B startup\n",
@@ -340,6 +340,9 @@ static void esdm_sp80090b_failure(struct esdm_health *health,
 		       es);
 		esdm_sp80090b_startup_failure(health, es);
 	}
+
+	esdm_rct_reset(rct);
+	esdm_apt_reinit(apt);
 }
 
 bool esdm_sp80090b_startup_complete_es(enum esdm_internal_es es)
@@ -382,42 +385,47 @@ static void esdm_apt_restart(struct esdm_apt *apt)
 	atomic_set(&apt->apt_trigger, ESDM_APT_WINDOW_SIZE);
 }
 
+static void esdm_apt_reinit(struct esdm_apt *apt)
+{
+	atomic_set(&apt->apt_count, 0);
+	atomic_set(&apt->apt_base, -1);
+	esdm_apt_restart(apt);
+}
+
 /*
  * Insert a new entropy event into APT
  *
- * This function does is void as it does not decide about the fate of a time
- * stamp. An APT failure can only happen at the same time of a stuck test
- * failure. Thus, the stuck failure will already decide how the time stamp
- * is handled.
- *
  * @health [in] Reference to health state
  * @now_time [in] Time stamp to process
+ *
+ * @return true if the current time stamp triggered an APT failure and must be
+ *	   dropped, false otherwise.
  */
-static void esdm_apt_insert(struct esdm_health *health, u64 now_time,
+static bool esdm_apt_insert(struct esdm_health *health, u64 now_time,
 			    enum esdm_internal_es es)
 {
 	struct esdm_health_es_state *es_state = &health->es_state[es];
 	struct esdm_apt *apt = &es_state->apt;
 
 	if (!esdm_sp80090b_health_requested())
-		return;
+		return false;
 
 	now_time &= ESDM_APT_WORD_MASK;
 
 	/* Initialization of APT */
-	if (!apt->apt_base_set) {
-		atomic_set(&apt->apt_base, now_time);
-		apt->apt_base_set = true;
-		return;
-	}
+	if (atomic_cmpxchg(&apt->apt_base, -1, now_time) == -1)
+		return false;
 
 	if (now_time == (unsigned int)atomic_read(&apt->apt_base)) {
 		u32 apt_val = (u32)atomic_inc_return_relaxed(&apt->apt_count);
 
-		if (apt_val >= apt->cutoff_permanent)
+		if (apt_val >= apt->cutoff_permanent) {
 			esdm_sp80090b_permanent_failure(health, es);
-		else if (apt_val >= apt->cutoff)
+			return true;
+		} else if (apt_val >= apt->cutoff) {
 			esdm_sp80090b_failure(health, es);
+			return true;
+		}
 	}
 
 	if (atomic_dec_and_test(&apt->apt_trigger)) {
@@ -425,6 +433,8 @@ static void esdm_apt_insert(struct esdm_health *health, u64 now_time,
 		esdm_apt_reset(apt, now_time);
 		esdm_sp80090b_startup(health, es);
 	}
+
+	return false;
 }
 
 /***************************************************************************
@@ -564,7 +574,8 @@ enum esdm_health_res esdm_health_test(u64 now_time, enum esdm_internal_es es)
 	if (!health->health_test_enabled)
 		return esdm_health_pass;
 
-	esdm_apt_insert(health, now_time, es);
+	if (esdm_apt_insert(health, now_time, es))
+		return esdm_health_fail_drop;
 
 	stuck = esdm_timestamp_stuck(es, now_time);
 	esdm_rct(health, es, stuck);
