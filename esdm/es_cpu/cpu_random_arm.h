@@ -22,83 +22,24 @@
 
 #if defined(__aarch64__)
 
-#include <arm_acle.h>
-#include <stdint.h>
-
 #include "bool.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
 
 /*
- * Read the feature register ID_AA64ISAR0_EL1
- *
- * Purpose: Provides information about the instructions implemented in
- * AArch64 state. For general information about the interpretation of the ID
- * registers, see 'Principles of the ID scheme for fields in ID registers'.
- *
- * Documentation: https://developer.arm.com/documentation/ddi0595/2021-06/AArch64-Registers/ID-AA64ISAR0-EL1--AArch64-Instruction-Set-Attribute-Register-0?lang=en
- *
- * No standard intrinsic exists for reading system ID registers, so the
- * inline asm is retained.
+ * AArch64 CPU ES is disabled rather than probing RNDR from userspace. This
+ * avoids EL0 crashes or hangs on kernels / hypervisors that do not safely
+ * expose the required CPU state or instructions.
  */
-#define ARM8_RNDR_FEATURE (UINT64_C(0xf) << 60)
-#define ARM8_SM4_FEATURE (UINT64_C(0xf) << 40)
-#define ARM8_SM3_FEATURE (UINT64_C(0xf) << 36)
-#define ARM8_SHA3_FEATURE (UINT64_C(0xf) << 32)
-#define ARM8_SHA2_FEATURE (UINT64_C(0xf) << 32)
-#define ARM8_SHA256_FEATURE (UINT64_C(0x1) << 32) /* SHA256 */
-#define ARM8_SHA256512_FEATURE (UINT64_C(0x1) << 33) /* SHA256 and SHA512 */
-#define ARM8_SHA1_FEATURE (UINT64_C(0xf) << 8)
-#define ARM8_PMULL_FEATURE (UINT64_C(0x1) << 5)
-#define ARM8_AES_FEATURE (UINT64_C(0x1) << 4)
-static inline bool arm_id_aa64isar0_el1_feature(unsigned long feature)
+static inline bool arm_rndr_available(void)
 {
-	static unsigned long id_aa64isar0_el1_val = 0xffffffffffffffff;
-
-	if (id_aa64isar0_el1_val == 0xffffffffffffffff) {
-		__asm__ __volatile__("mrs %0, id_aa64isar0_el1"
-				     : "=r"(id_aa64isar0_el1_val));
-
-		if (id_aa64isar0_el1_val == 0xffffffffffffffff)
-			return false;
-	}
-
-	return (id_aa64isar0_el1_val & feature) ? true : false;
-}
-
-/*
- * RNDRRS, Reseeded Random Number. Returns a 64-bit random number which is
- * reseeded from the True Random Number source immediately before the read
- * of the random number.
- *
- * The ACLE intrinsic __rndrrs returns 0 on success (a genuine random number
- * was produced) and non-zero on failure.
- */
-__attribute__((target("+rng"))) static inline bool arm_seed(unsigned long *data)
-{
-	uint64_t val;
-
-	if (__rndrrs(&val) != 0)
-		return false;
-
-	*data = (unsigned long)val;
-	return true;
+	return false;
 }
 
 static inline bool cpu_es_get(unsigned long *buf)
 {
-	unsigned int i = 0;
-
-	if (!arm_id_aa64isar0_el1_feature(ARM8_RNDR_FEATURE))
-		return false;
-
-	for (i = 0; i < sizeof(unsigned long);
-	     i += sizeof(unsigned long), buf += sizeof(unsigned long)) {
-		if (!arm_seed(buf))
-			return false;
-	}
-
-	return true;
+	(void)buf;
+	return false;
 }
 
 static inline unsigned int cpu_es_multiplier(void)
