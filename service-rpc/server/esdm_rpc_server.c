@@ -525,6 +525,68 @@ static bool esdm_time_after(struct timespec *curr, struct timespec *timeout)
 	return false;
 }
 
+static int esdm_rpcs_set_listening_fd_state(struct esdm_rpc_thread *thread,
+					    int epfd,
+					    bool *listening_fd_registered,
+					    size_t num_connections,
+					    size_t max_connections)
+{
+	bool enable_listening_fd;
+
+	if (thread == NULL || listening_fd_registered == NULL)
+		return -EINVAL;
+
+	enable_listening_fd = (num_connections < max_connections);
+	if (*listening_fd_registered == enable_listening_fd)
+		return 0;
+
+	if (enable_listening_fd) {
+		if (epoll_ctl(epfd, EPOLL_CTL_ADD,
+			      thread->proto->server_listening_fd,
+			      &(struct epoll_event){
+				      .events = EPOLLIN,
+				      .data.ptr = NULL,
+			      }) < 0) {
+			switch (errno) {
+			case EEXIST:
+				*listening_fd_registered = true;
+				return 0;
+			case ENOMEM:
+			case ENOSPC:
+				esdm_logger(
+					LOGGER_ERR, LOGGER_C_RPC,
+					"Unable to re-add server FD %d to epoll: %s - retrying later\n",
+					thread->proto->server_listening_fd,
+					strerror(errno));
+				return 0;
+			default:
+				esdm_logger(
+					LOGGER_ERR, LOGGER_C_RPC,
+					"Unable to re-add server FD %d to epoll\n",
+					thread->proto->server_listening_fd);
+				return -errno;
+			}
+		}
+	} else {
+		if (epoll_ctl(epfd, EPOLL_CTL_DEL,
+			      thread->proto->server_listening_fd, NULL) < 0) {
+			switch (errno) {
+			case ENOENT:
+				*listening_fd_registered = false;
+				return 0;
+			default:
+				esdm_logger(LOGGER_ERR, LOGGER_C_RPC,
+					    "Unable to remove server FD %d from epoll\n",
+					    thread->proto->server_listening_fd);
+				return -errno;
+			}
+		}
+	}
+
+	*listening_fd_registered = enable_listening_fd;
+	return 0;
+}
+
 /* Thread main for receiving new connections and processing them. */
 static int esdm_rpcs_handler(void *args)
 {
@@ -536,6 +598,7 @@ static int esdm_rpcs_handler(void *args)
 	struct epoll_event events[ESDM_RPCS_MAX_EVENTS];
 	const size_t max_connections = 1024;
 	size_t num_connections = 0;
+	bool listening_fd_registered = false;
 	int epfd = -1;
 	int tfd = -1;
 	int ret = 0;
@@ -558,17 +621,12 @@ static int esdm_rpcs_handler(void *args)
 	}
 
 	/* server socket */
-	if (epoll_ctl(epfd, EPOLL_CTL_ADD, thread->proto->server_listening_fd,
-		      &(struct epoll_event){
-			      .events = EPOLLIN,
-			      .data.ptr = NULL,
-		      }) < 0) {
-		esdm_logger(LOGGER_ERR, LOGGER_C_RPC,
-			    "Unable to add server FD %d to epoll\n",
-			    thread->proto->server_listening_fd);
-		ret = -errno;
+	ret = esdm_rpcs_set_listening_fd_state(thread, epfd,
+					      &listening_fd_registered,
+					      num_connections,
+					      max_connections);
+	if (ret < 0)
 		goto out;
-	}
 
 	/* cleanup timer */
 	tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
@@ -616,6 +674,13 @@ static int esdm_rpcs_handler(void *args)
 	}
 
 	while (atomic_read(&server_exit) == 0) {
+		ret = esdm_rpcs_set_listening_fd_state(thread, epfd,
+					      &listening_fd_registered,
+					      num_connections,
+					      max_connections);
+		if (ret < 0)
+			goto out;
+
 		int nfds = epoll_wait(epfd, events, ESDM_RPCS_MAX_EVENTS, -1);
 		/* signal? */
 		if (nfds < 0 && errno == EINTR) {
@@ -725,6 +790,13 @@ static int esdm_rpcs_handler(void *args)
 				esdm_logger(LOGGER_DEBUG, LOGGER_C_RPC,
 					    "num connections: %lu\n",
 					    num_connections);
+				ret = esdm_rpcs_set_listening_fd_state(
+					thread, epfd,
+					&listening_fd_registered,
+					num_connections,
+					max_connections);
+				if (ret < 0)
+					goto out;
 			}
 
 			if (events[i].events &
@@ -747,6 +819,13 @@ static int esdm_rpcs_handler(void *args)
 					esdm_logger(LOGGER_DEBUG, LOGGER_C_RPC,
 						    "num connections: %lu\n",
 						    num_connections);
+					ret = esdm_rpcs_set_listening_fd_state(
+						thread, epfd,
+						&listening_fd_registered,
+						num_connections,
+						max_connections);
+					if (ret < 0)
+						goto out;
 					continue;
 				}
 
@@ -766,6 +845,13 @@ static int esdm_rpcs_handler(void *args)
 					esdm_logger(LOGGER_DEBUG, LOGGER_C_RPC,
 						    "num connections: %lu\n",
 						    num_connections);
+					ret = esdm_rpcs_set_listening_fd_state(
+						thread, epfd,
+						&listening_fd_registered,
+						num_connections,
+						max_connections);
+					if (ret < 0)
+						goto out;
 				}
 			}
 		}
@@ -793,6 +879,13 @@ static int esdm_rpcs_handler(void *args)
 					esdm_logger(LOGGER_DEBUG, LOGGER_C_RPC,
 						    "num connections: %lu\n",
 						    num_connections);
+					ret = esdm_rpcs_set_listening_fd_state(
+						thread, epfd,
+						&listening_fd_registered,
+						num_connections,
+						max_connections);
+					if (ret < 0)
+						goto out;
 				}
 			}
 		}

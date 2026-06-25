@@ -68,6 +68,14 @@ if get_option('esdm-server').enabled()
 			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
 		)
 
+	rpc_max_connections_test = executable(
+			'rpc_max_connections_test',
+			[ esdm_tester_common, 'rpc_max_connections_test.c' ],
+			include_directories: include_dirs_client,
+			dependencies: [ dependencies_client ],
+			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
+		)
+
 	# Available test targets:
 	#	esdm-server: esdm_server
 	#	esdm-cuse-random: esdm_cuse_random
@@ -102,6 +110,10 @@ if get_option('esdm-server').enabled()
 		is_parallel: false)
 
 	test('RPC call seed_lvl_test', rpc_seed_lvl_test,
+		env: [ tester_esdm_env ],
+		is_parallel: false)
+
+	test('RPC handler max_connections regression', rpc_max_connections_test,
 		env: [ tester_esdm_env ],
 		is_parallel: false)
 endif
