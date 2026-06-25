@@ -130,4 +130,16 @@ if get_option('esdm-server').enabled()
 		args : [ '1' ],
 		timeout: 300,
 		is_parallel: false)
+
+	if get_option('crypto_backend') == 'openssl' and get_option('fips140')
+		esdm_openssl_fips_fetch_test = executable(
+				'esdm_openssl_fips_fetch_test',
+				[ 'esdm_openssl_fips_fetch_test.c' ],
+				include_directories: include_dirs_server,
+				link_with: esdm_static_lib,
+				dependencies: dependencies_server,
+			)
+		test('ESDM OpenSSL DRBG enforces FIPS provider',
+			esdm_openssl_fips_fetch_test)
+	endif
 endif
