@@ -132,7 +132,12 @@ static void esdm_sched_reset(void)
 	/* Trigger GCD calculation anew. */
 	esdm_gcd_set(0);
 
-	for_each_online_cpu (cpu) {
+	/*
+	 * Per-CPU scheduler buffers are allocated for all possible CPUs. Reset all
+	 * of them here so CPUs that are offline during reset cannot later expose
+	 * stale pre-reset entropy state after they are hotplugged back online.
+	 */
+	for_each_possible_cpu(cpu) {
 		smp_store_release(per_cpu_ptr(&esdm_sched_array_rp, cpu), 0);
 		smp_store_release(per_cpu_ptr(&esdm_sched_array_wp, cpu), 0);
 		memzero_explicit(*per_cpu_ptr(&esdm_sched_array, cpu),
