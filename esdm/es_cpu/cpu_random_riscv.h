@@ -23,11 +23,13 @@
 #if defined(__riscv)
 
 #include <stdint.h>
+#include <string.h>
 
 #include "bool.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
 
+#if !defined(ESDM_TESTING) || !defined(ESDM_RISCV_SEED_FN)
 static inline uint32_t riscv_seed(void)
 {
 	uint32_t data;
@@ -36,15 +38,21 @@ static inline uint32_t riscv_seed(void)
 
 	return data;
 }
+#ifdef ESDM_RISCV_SEED_FN
+#undef ESDM_RISCV_SEED_FN
+#endif
+#define ESDM_RISCV_SEED_FN riscv_seed
+#endif
 
 static inline bool cpu_es_get(unsigned long *buf)
 {
+	uint32_t tmp[sizeof(unsigned long) / sizeof(uint32_t)];
 	unsigned int i = 0;
 
-	for (i = 0; i < sizeof(unsigned long);
-	     i += sizeof(uint32_t), buf += sizeof(uint32_t))
-		*buf = riscv_seed();
+	for (i = 0; i < (sizeof(tmp) / sizeof(tmp[0])); i++)
+		tmp[i] = ESDM_RISCV_SEED_FN();
 
+	memcpy(buf, tmp, sizeof(tmp));
 	return true;
 }
 
