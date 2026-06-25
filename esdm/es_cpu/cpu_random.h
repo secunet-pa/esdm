@@ -48,4 +48,11 @@ static inline unsigned int cpu_es_multiplier(void)
 
 #endif
 
+#ifndef ESDM_CPU_ES_AVAILABLE_DEFINED
+static inline bool cpu_es_available(void)
+{
+	return false;
+}
+#endif
+
 #endif /* _CPU_RANDOM */

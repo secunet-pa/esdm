@@ -23,14 +23,24 @@
 #if defined(__s390__)
 
 #include <stdint.h>
+#include <sys/auxv.h>
 
+#if defined(__has_include)
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
+#endif
+
+#include "atomic.h"
 #include "bool.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
+#define ESDM_CPU_ES_AVAILABLE_DEFINED
 
 /* Function code 114 as per Principles of Operation */
 #define CPACF_PRNO_TRNG 0x72
 #define CPACF_PRNO 0xb93c /* MSA5 */
+#define CPACF_MSA5_FACILITY_BIT 57
 
 /**
  * cpacf_trng() - executes the TRNG subfunction of the PRNO instruction
@@ -57,8 +67,52 @@ static inline void cpacf_trng(uint8_t *ucbuf, unsigned long ucbuf_len,
 		: "cc", "memory");
 }
 
+static inline int s390_msa5_available(void)
+{
+	static atomic_t s390_msa5_avail = ATOMIC_INIT(-1);
+	int avail = atomic_read(&s390_msa5_avail);
+
+	if (avail > -1)
+		return avail;
+
+#if defined(HWCAP_S390_STFLE)
+	{
+		uint64_t facilities = 0;
+		register unsigned long reg0 asm("0") = 0;
+		unsigned long hwcap = getauxval(AT_HWCAP);
+
+		if (!(hwcap & HWCAP_S390_STFLE)) {
+			avail = false;
+		} else {
+			__asm__ __volatile__("stfle %0"
+					     : "=Q"(facilities), "+d"(reg0)
+					     :
+					     : "cc", "memory");
+			avail = !!(facilities &
+					  (UINT64_C(1)
+					   << (63 - CPACF_MSA5_FACILITY_BIT)));
+		}
+	}
+#else
+	avail = false;
+#endif
+
+	if (atomic_cmpxchg(&s390_msa5_avail, -1, avail) != -1)
+		avail = atomic_read(&s390_msa5_avail);
+
+	return avail;
+}
+
+static inline bool cpu_es_available(void)
+{
+	return !!s390_msa5_available();
+}
+
 static inline bool cpu_es_get(unsigned long *buf)
 {
+	if (!cpu_es_available())
+		return false;
+
 	cpacf_trng(NULL, 0, (uint8_t *)buf, sizeof(unsigned long));
 	return true;
 }

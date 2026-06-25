@@ -55,6 +55,9 @@ static int esdm_cpu_init(void)
 
 static uint32_t esdm_cpu_entropylevel(uint32_t requested_bits)
 {
+	if (!cpu_es_available())
+		return 0;
+
 	return esdm_fast_noise_entropylevel(esdm_config_es_cpu_entropy_rate(),
 					    requested_bits);
 }
@@ -73,6 +76,9 @@ static uint32_t esdm_get_cpu_data(uint8_t *outbuf, uint32_t requested_bits)
 	BUILD_BUG_ON(ESDM_SEED_BUFFER_INIT_ADD_BITS % sizeof(unsigned long));
 	/* ensure we have aligned buffers */
 	BUILD_BUG_ON(ESDM_KCAPI_ALIGN % sizeof(unsigned long));
+
+	if (!cpu_es_available())
+		return 0;
 
 	for (i = 0; i < (requested_bits >> 3); i += sizeof(unsigned long)) {
 		/*
@@ -270,11 +276,7 @@ static void esdm_cpu_es_state(char *buf, size_t buflen)
 
 static bool esdm_cpu_active(void)
 {
-#ifdef ESDM_CPU_ES_IMPLEMENTED
-	return true;
-#else
-	return false;
-#endif
+	return cpu_es_available();
 }
 
 struct esdm_es_cb esdm_es_cpu = {

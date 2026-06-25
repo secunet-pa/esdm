@@ -28,6 +28,7 @@
 #include "bool.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
+#define ESDM_CPU_ES_AVAILABLE_DEFINED
 
 /*
  * Read the feature register ID_AA64ISAR0_EL1
@@ -85,11 +86,16 @@ __attribute__((target("+rng"))) static inline bool arm_seed(unsigned long *data)
 	return true;
 }
 
+static inline bool cpu_es_available(void)
+{
+	return arm_id_aa64isar0_el1_feature(ARM8_RNDR_FEATURE);
+}
+
 static inline bool cpu_es_get(unsigned long *buf)
 {
 	unsigned int i = 0;
 
-	if (!arm_id_aa64isar0_el1_feature(ARM8_RNDR_FEATURE))
+	if (!cpu_es_available())
 		return false;
 
 	for (i = 0; i < sizeof(unsigned long);

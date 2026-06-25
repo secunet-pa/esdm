@@ -17,6 +17,7 @@
  * DAMAGE.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -131,6 +132,57 @@ static int es_cpu_poolsize(uint32_t expected_ent_level)
 	return 0;
 }
 
+static int es_cpu_inactive_runtime(void)
+{
+	struct entropy_es eb_es;
+	uint8_t zero[ESDM_DRNG_INIT_SEED_SIZE_BYTES];
+	uint32_t ret;
+
+	if (!esdm_es[esdm_ext_es_cpu]->max_entropy ||
+	    !esdm_es[esdm_ext_es_cpu]->curr_entropy ||
+	    !esdm_es[esdm_ext_es_cpu]->get_ent) {
+		printf("ES CPU - fail: callbacks missing for inactive runtime test\n");
+		return 1;
+	}
+
+	esdm_config_es_cpu_entropy_rate_set(ESDM_DRNG_SECURITY_STRENGTH_BITS);
+
+	ret = esdm_es[esdm_ext_es_cpu]->max_entropy();
+	if (ret != 0) {
+		printf("ES CPU - fail: inactive source reported max_entropy %u\n",
+		       ret);
+		return 1;
+	}
+	printf("ES CPU - pass: inactive source reports zero max_entropy\n");
+
+	ret = esdm_es[esdm_ext_es_cpu]->curr_entropy(esdm_security_strength());
+	if (ret != 0) {
+		printf("ES CPU - fail: inactive source reported curr_entropy %u\n",
+		       ret);
+		return 1;
+	}
+	printf("ES CPU - pass: inactive source reports zero curr_entropy\n");
+
+	memset(&eb_es, 0, sizeof(eb_es));
+	memset(&zero, 0, sizeof(zero));
+	esdm_es[esdm_ext_es_cpu]->get_ent(&eb_es, ESDM_DRNG_INIT_SEED_SIZE_BITS,
+					  true);
+	if (eb_es.e_bits != 0) {
+		printf("ES CPU - fail: inactive source delivered %u bits\n",
+		       eb_es.e_bits);
+		return 1;
+	}
+	printf("ES CPU - pass: inactive source delivered zero entropy bits\n");
+
+	if (memcmp(eb_es.e, zero, ESDM_DRNG_INIT_SEED_SIZE_BYTES) != 0) {
+		printf("ES CPU - fail: inactive source modified output buffer\n");
+		return 1;
+	}
+	printf("ES CPU - pass: inactive source left output buffer unchanged\n");
+
+	return 0;
+}
+
 static int es_cpu_name(void)
 {
 	const char *name = esdm_es[esdm_ext_es_cpu]->name;
@@ -167,6 +219,7 @@ static int es_cpu_init(void)
 
 int main(int argc, char *argv[])
 {
+	bool active;
 	uint32_t i;
 	int ret;
 
@@ -180,6 +233,15 @@ int main(int argc, char *argv[])
 		return ret;
 
 	ret += es_cpu_name();
+
+	active = esdm_es[esdm_ext_es_cpu]->active ?
+			 esdm_es[esdm_ext_es_cpu]->active() : true;
+	if (!active) {
+		ret += es_cpu_inactive_runtime();
+		printf("ES CPU - skip: runtime CPU entropy source inactive\n");
+		ret += es_cpu_getstate();
+		return ret;
+	}
 
 	for (i = 1; i <= ESDM_DRNG_SECURITY_STRENGTH_BITS; i++) {
 		ret += es_cpu_poolsize(i);
