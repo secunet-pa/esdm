@@ -19,7 +19,16 @@ if get_option('es_cpu').enabled()
 		link_with: esdm_static_lib,
 	)
 
+	es_cpu_arm_rng_tester = executable(
+		'es_cpu_arm_rng_tester',
+		[ 'es_cpu_arm_rng_test.c' ],
+		dependencies: dependencies_server,
+		include_directories: include_dirs_server,
+		link_with: esdm_static_lib,
+	)
+
 	test('ES CPU', es_cpu_tester)
+	test('ES CPU ARM RNDR gating', es_cpu_arm_rng_tester)
 endif
 
 if get_option('es_kernel').enabled()
