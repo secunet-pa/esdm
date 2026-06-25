@@ -36,6 +36,28 @@
 
 static uint32_t esdm_cpu_data_multiplier = 0;
 
+#ifdef ESDM_TESTMODE
+static esdm_cpu_es_get_cb_t esdm_cpu_test_get_cb = NULL;
+
+void esdm_cpu_test_set_get_cb(esdm_cpu_es_get_cb_t cb)
+{
+	__atomic_store_n(&esdm_cpu_test_get_cb, cb, __ATOMIC_RELEASE);
+}
+#endif
+
+static bool esdm_cpu_arch_get(unsigned long *buf)
+{
+#ifdef ESDM_TESTMODE
+	esdm_cpu_es_get_cb_t cb =
+		__atomic_load_n(&esdm_cpu_test_get_cb, __ATOMIC_ACQUIRE);
+
+	if (cb)
+		return cb(buf);
+#endif
+
+	return cpu_es_get(buf);
+}
+
 static int esdm_cpu_init(void)
 {
 	esdm_cpu_data_multiplier = cpu_es_multiplier();
@@ -81,9 +103,10 @@ static uint32_t esdm_get_cpu_data(uint8_t *outbuf, uint32_t requested_bits)
 		 */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcast-align"
-		if (!cpu_es_get((unsigned long *)(outbuf + i))) {
+		if (!esdm_cpu_arch_get((unsigned long *)(outbuf + i))) {
 #pragma GCC diagnostic pop
-			esdm_config_es_cpu_entropy_rate_set(0);
+			esdm_logger(LOGGER_DEBUG, LOGGER_C_ES,
+				    "CPU ES sample failed, leaving configured entropy rate unchanged\n");
 			return 0;
 		}
 	}
