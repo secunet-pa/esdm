@@ -418,6 +418,7 @@ static void esdm_sched_es_state(char *buf, size_t buflen)
 			esdm_sched_requested_bits_set);
 
 		ret = ioctl(esdm_sched_entropy_fd, ESDM_SCHED_STATUS, status_p);
+		status_p[sizeof(status) - 1] = '\0';
 		if (ret < 0) {
 			snprintf(buf, buflen,
 				 " failure in reading kernel status\n");

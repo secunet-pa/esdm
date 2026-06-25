@@ -420,6 +420,7 @@ static void esdm_irq_es_state(char *buf, size_t buflen)
 		esdm_irq_set_entropy_rate_locked(esdm_irq_requested_bits_set);
 
 		ret = ioctl(esdm_irq_entropy_fd, ESDM_IRQ_STATUS, status_p);
+		status_p[sizeof(status) - 1] = '\0';
 		if (ret < 0) {
 			snprintf(buf, buflen,
 				 " failure in reading kernel status\n");

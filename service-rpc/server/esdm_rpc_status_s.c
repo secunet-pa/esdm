@@ -41,15 +41,17 @@ void esdm_rpc_status(UnprivAccess_Service *service,
 	}
 
 	size_t alloc_size = min_uint32(request->maxlen, ESDM_RPC_MAX_DATA);
+	size_t status_size = max_size(alloc_size, 1);
 
-	status = malloc(alloc_size);
+	status = calloc(1, status_size);
 	if (!status) {
 		response.ret = -ENOMEM;
 		closure(&response, closure_data);
 		return;
 	}
 
-	esdm_status(status, alloc_size);
+	if (alloc_size)
+		esdm_status(status, alloc_size);
 	response.ret = 0;
 	response.buffer = status;
 	closure(&response, closure_data);
