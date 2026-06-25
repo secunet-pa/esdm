@@ -20,6 +20,7 @@
 #ifndef _ESDM_ES_IRQ_H
 #define _ESDM_ES_IRQ_H
 
+#include <errno.h>
 #include <linux/ioctl.h>
 #include <sys/types.h>
 
@@ -68,7 +69,18 @@
 #define ESDM_IRQ_STATUS _IOR(ESDMIO, 0x04, char[250])
 
 bool esdm_irq_enabled(void);
+void esdm_irq_cache_write_lock(void);
+void esdm_irq_cache_invalidate_locked(void);
+void esdm_irq_cache_write_unlock(void);
 extern struct esdm_es_cb esdm_es_irq;
+
+#ifdef ESDM_TESTMODE
+int esdm_irq_cache_prime_for_test(const uint8_t *seed, size_t seed_len,
+				  uint32_t requested_bits,
+				  uint32_t e_bits);
+bool esdm_irq_cache_try_get_for_test(struct entropy_es *eb_es,
+				     uint32_t requested_bits);
+#endif
 
 #else /* ESDM_ES_IRQ */
 
@@ -76,6 +88,40 @@ static inline bool esdm_irq_enabled(void)
 {
 	return false;
 }
+
+static inline void esdm_irq_cache_write_lock(void)
+{
+}
+
+static inline void esdm_irq_cache_invalidate_locked(void)
+{
+}
+
+static inline void esdm_irq_cache_write_unlock(void)
+{
+}
+
+#ifdef ESDM_TESTMODE
+static inline int esdm_irq_cache_prime_for_test(const uint8_t *seed,
+						size_t seed_len,
+						uint32_t requested_bits,
+						uint32_t e_bits)
+{
+	(void)seed;
+	(void)seed_len;
+	(void)requested_bits;
+	(void)e_bits;
+	return -EOPNOTSUPP;
+}
+
+static inline bool esdm_irq_cache_try_get_for_test(struct entropy_es *eb_es,
+						    uint32_t requested_bits)
+{
+	(void)eb_es;
+	(void)requested_bits;
+	return false;
+}
+#endif
 
 #endif /* ESDM_ES_IRQ */
 
