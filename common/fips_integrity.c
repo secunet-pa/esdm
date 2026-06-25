@@ -157,11 +157,77 @@ out:
 	return ret;
 }
 
+static int open_checkfile(const char *checkfile, FILE **file)
+{
+	int fd;
+	int ret;
+	struct stat sb;
+	struct stat pre_sb;
+	int flags = O_RDONLY | O_CLOEXEC;
+	uid_t trusted_uid = geteuid();
+
+	if (!strcmp(checkfile, "-")) {
+		*file = stdin;
+		return 0;
+	}
+
+	ret = lstat(checkfile, &pre_sb);
+	if (ret)
+		return -errno;
+	if (S_ISLNK(pre_sb.st_mode))
+		return -ELOOP;
+
+#ifdef O_NOFOLLOW
+	flags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+	flags |= O_NONBLOCK;
+#endif
+
+	fd = open(checkfile, flags);
+	if (fd < 0)
+		return -errno;
+
+	ret = fstat(fd, &sb);
+	if (ret) {
+		ret = -errno;
+		goto out;
+	}
+
+	if (pre_sb.st_dev != sb.st_dev || pre_sb.st_ino != sb.st_ino) {
+		ret = -ELOOP;
+		goto out;
+	}
+
+	if (!S_ISREG(sb.st_mode)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if ((sb.st_uid != 0 && sb.st_uid != trusted_uid) ||
+	    (sb.st_mode & (S_IWGRP | S_IWOTH)) || sb.st_nlink != 1) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	*file = fdopen(fd, "r");
+	if (!*file) {
+		ret = -errno;
+		goto out;
+	}
+
+	return 0;
+
+out:
+	close(fd);
+	return ret;
+}
+
 static int process_checkfile(const char *checkfile, const char *targetfile)
 {
 	ESDM_HMAC_CTX_ON_STACK(hmac_ctx, esdm_sha256);
 	FILE *file = NULL;
-	int ret = 0, checked_any = 0;
+	int ret = 0, checked_any = 0, close_file = 0;
 	size_t size = 0;
 	uint8_t *memblock = NULL;
 
@@ -172,29 +238,15 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 	 */
 	char buf[(4096 + 128 + 2 + 1)];
 
-	file = strcmp(checkfile, "-") ? fopen(checkfile, "r") : stdin;
-	if (!file) {
+	ret = open_checkfile(checkfile, &file);
+	if (ret) {
 		fprintf(stderr,
 			FIPS_INTEGRITY_LOGGER_PREFIX
-			"Cannot open file %s, creating it\n",
-			checkfile);
-
-		if (fips_create_checkfile(checkfile, targetfile)) {
-			fprintf(stderr,
-				FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot create file %s\n",
-				checkfile);
-			goto out;
-		}
-		file = fopen(checkfile, "r");
-		if (!file) {
-			fprintf(stderr,
-				FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot open file %s\n",
-				checkfile);
-			goto out;
-		}
+			"Cannot open file %s: %s\n",
+			checkfile, strerror(-ret));
+		goto out;
 	}
+	close_file = (file != stdin);
 
 	ret = mmap_file(targetfile, &memblock, &size);
 	if (ret)
@@ -266,7 +318,7 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 
 out:
 	esdm_hmac_zero(hmac_ctx);
-	if (file)
+	if (close_file && file)
 		fclose(file);
 	if (memblock)
 		munmap(memblock, size);
