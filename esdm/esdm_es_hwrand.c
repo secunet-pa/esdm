@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "build_bug_on.h"
@@ -72,6 +73,45 @@ static void esdm_hwrand_finalize(void)
 #endif
 }
 
+static ssize_t esdm_hwrand_safe_read_nonblock(int fd, uint8_t *buf,
+					      size_t buflen)
+{
+	ssize_t readlen;
+	ssize_t bytes_read = 0;
+
+	if (!buflen)
+		return 0;
+
+	do {
+		readlen = read(fd, buf, buflen);
+		if (readlen > 0) {
+			buflen -= (size_t)readlen;
+			buf += (size_t)readlen;
+			bytes_read += readlen;
+		} else if (readlen == 0) {
+			break;
+		} else if (errno == EINTR) {
+			continue;
+		} else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			break;
+		} else {
+			return -errno;
+		}
+	} while (buflen);
+
+	return bytes_read;
+}
+
+#ifdef ESDM_TESTMODE
+void esdm_hwrand_set_fd(int fd)
+{
+	mutex_lock(&hwrand_mutex);
+	esdm_hwrand_finalize_locked();
+	esdm_hwrand_fd = fd;
+	mutex_unlock(&hwrand_mutex);
+}
+#endif
+
 static int esdm_hwrand_init(void)
 {
 	mutex_lock(&hwrand_mutex);
@@ -79,7 +119,8 @@ static int esdm_hwrand_init(void)
 	/* Allow the init function to be called multiple times */
 	esdm_hwrand_finalize_locked();
 
-	esdm_hwrand_fd = open(ESDM_ES_HWRAND_IF, O_RDONLY | O_CLOEXEC);
+	esdm_hwrand_fd = open(ESDM_ES_HWRAND_IF,
+			      O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (esdm_hwrand_fd < 0) {
 		esdm_logger(
 			LOGGER_WARN, LOGGER_C_ES,
@@ -138,7 +179,8 @@ static uint32_t esdm_hwrand_poolsize(void)
 /*
  * Read entropy from /dev/hwrng in chunks. Many hwrng backends impose an upper
  * limit on a single read (e.g. 32 bytes for a TPM 2.0); chunking ensures
- * compatibility across all backends.
+ * compatibility across all backends while nonblocking I/O prevents synchronous
+ * reseeds from stalling behind a slow hardware RNG.
  */
 static void esdm_hwrand_get_sync(struct entropy_es *eb_es,
 				 uint32_t requested_bits)
@@ -148,7 +190,7 @@ static void esdm_hwrand_get_sync(struct entropy_es *eb_es,
 	uint32_t done_bits = 0;
 
 	/*
-	 * Use an exclusive lock: on I/O failure esdm_hwrand_fd is closed and
+	 * Use an exclusive lock: on hard I/O failure esdm_hwrand_fd is closed and
 	 * reset, which is a write to shared state.
 	 */
 	mutex_lock(&hwrand_mutex);
@@ -157,12 +199,27 @@ static void esdm_hwrand_get_sync(struct entropy_es *eb_es,
 		goto err;
 
 	do {
+		ssize_t ret;
 		uint32_t chunk_size_bits = min_uint32(
 			hwrng_chunk_len * 8, requested_bits - done_bits);
 		uint32_t chunk_size_bytes = chunk_size_bits >> 3;
 
-		if (esdm_safe_read(esdm_hwrand_fd, buffer, hwrng_chunk_len) !=
-		    (ssize_t)hwrng_chunk_len) {
+		ret = esdm_hwrand_safe_read_nonblock(esdm_hwrand_fd, buffer,
+						    chunk_size_bytes);
+		if (ret != (ssize_t)chunk_size_bytes) {
+			if (ret < 0) {
+				esdm_logger(
+					LOGGER_WARN, LOGGER_C_ES,
+					"Disabling /dev/hwrng-based entropy source after read error on %s: %s\n",
+					ESDM_ES_HWRAND_IF,
+					strerror((int)-ret));
+				esdm_hwrand_finalize_locked();
+			} else {
+				esdm_logger(
+					LOGGER_DEBUG, LOGGER_C_ES,
+					"/dev/hwrng delivered only %zd of %u requested bytes immediately, implying 0 bits of entropy\n",
+					ret, chunk_size_bytes);
+			}
 			goto err;
 		}
 		memcpy(eb_es->e + (done_bits >> 3), buffer, chunk_size_bytes);
