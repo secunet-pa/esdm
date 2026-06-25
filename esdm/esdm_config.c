@@ -197,6 +197,7 @@ void esdm_config_es_irq_entropy_rate_set(uint32_t ent)
 		esdm_config_es_sched_entropy_rate_set(0);
 
 	esdm_config.esdm_es_irq_entropy_rate_bits = val;
+	esdm_irq_update_entropy_rate();
 	esdm_es_add_entropy();
 }
 

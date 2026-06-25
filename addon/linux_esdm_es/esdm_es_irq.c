@@ -117,8 +117,12 @@ static u32 esdm_irq_avail_pool_size(void)
 static u32 esdm_irq_avail_entropy(u32 __unused)
 {
 	u32 events = 0;
+	u32 entropy_bits = READ_ONCE(esdm_irq_entropy_bits);
 	u32 r_pos, w_pos;
 	int cpu;
+
+	if (!entropy_bits)
+		return 0;
 
 	/* Only deliver entropy when SP800-90B self test is completed */
 	if (!esdm_sp80090b_startup_complete_es(esdm_int_es_irq))
@@ -135,9 +139,9 @@ static u32 esdm_irq_avail_entropy(u32 __unused)
 
 	if (esdm_sp80090c_compliant()) {
 		return esdm_reduce_by_osr(
-			esdm_data_to_entropy(events, esdm_irq_entropy_bits));
+			esdm_data_to_entropy(events, entropy_bits));
 	} else {
-		return esdm_data_to_entropy(events, esdm_irq_entropy_bits);
+		return esdm_data_to_entropy(events, entropy_bits);
 	}
 }
 
@@ -149,12 +153,16 @@ static bool esdm_irq_pool_extract_block(uint8_t *block, size_t partial_len,
 {
 	u32 found_events, collected_events = 0, collected_ent_bits,
 			  requested_events, returned_ent_bits, requested_bits;
+	u32 entropy_bits = READ_ONCE(esdm_irq_entropy_bits);
 	LIST_HEAD(seedlist);
 	bool ok = false;
 	int ret, cpu;
 
 	/* init returned bits with 0, increase, if generate successful */
 	*returned_bits = 0;
+
+	if (!entropy_bits)
+		goto out;
 
 	if ((partial_len >> 3) >
 	    esdm_drbg_cb->drbg_sec_strength(esdm_irq_drbg_state)) {
@@ -168,11 +176,11 @@ static bool esdm_irq_pool_extract_block(uint8_t *block, size_t partial_len,
 	if (!esdm_drbg_cb->drbg_is_initialized(esdm_irq_drbg_state)) {
 		requested_events =
 			esdm_entropy_to_data(requested_bits + esdm_init_osr(),
-					     esdm_irq_entropy_bits);
+					     entropy_bits);
 	} else {
 		requested_events = esdm_entropy_to_data(
 			requested_bits + esdm_compress_osr(),
-			esdm_irq_entropy_bits);
+			entropy_bits);
 	}
 
 	for_each_online_cpu (cpu) {
@@ -241,7 +249,7 @@ static bool esdm_irq_pool_extract_block(uint8_t *block, size_t partial_len,
 	}
 
 	collected_ent_bits =
-		esdm_data_to_entropy(collected_events, esdm_irq_entropy_bits);
+		esdm_data_to_entropy(collected_events, entropy_bits);
 	/* Apply oversampling: discount requested oversampling rate */
 	if (!esdm_drbg_cb->drbg_is_initialized(esdm_irq_drbg_state)) {
 		returned_ent_bits = esdm_reduce_by_init_osr(collected_ent_bits);
@@ -415,6 +423,9 @@ static void esdm_time_process(void)
 /* Hot code path - Callback for interrupt handler */
 static void esdm_add_interrupt_randomness(int irq)
 {
+	if (!READ_ONCE(esdm_irq_entropy_bits))
+		return;
+
 	esdm_time_process();
 }
 
@@ -441,7 +452,13 @@ static void esdm_irq_es_state(unsigned char *buf, size_t buflen)
 
 static void esdm_irq_set_entropy_rate(u32 rate)
 {
-	esdm_irq_entropy_bits = max_t(u32, ESDM_IRQ_ENTROPY_BITS, rate);
+	if (!rate) {
+		WRITE_ONCE(esdm_irq_entropy_bits, 0);
+		return;
+	}
+
+	WRITE_ONCE(esdm_irq_entropy_bits,
+		   max_t(u32, ESDM_IRQ_ENTROPY_BITS, rate));
 }
 
 struct esdm_es_cb esdm_es_irq = {

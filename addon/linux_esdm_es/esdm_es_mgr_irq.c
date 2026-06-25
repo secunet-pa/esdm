@@ -28,6 +28,7 @@ int esdm_es_mgr_irq_ioctl(unsigned int cmd, unsigned long arg)
 	struct entropy_buf eb __aligned(ESDM_KCAPI_ALIGN);
 	char status[250];
 	u32 data, data2, __user *p = (int __user *)arg;
+	bool disable_entropy_rate;
 	int ret = 0;
 	void __user *argp = (void __user *)arg;
 
@@ -61,8 +62,16 @@ int esdm_es_mgr_irq_ioctl(unsigned int cmd, unsigned long arg)
 		if (get_user(data2, p++))
 			return -EFAULT;
 
+		disable_entropy_rate = !!(data &
+						 ESDM_ES_MGR_ENTROPY_RATE_DISABLE_BIT);
+
 		if (data & ESDM_ES_MGR_RESET_BIT)
 			esdm_es_mgr_irq_reset();
+
+		if (disable_entropy_rate) {
+			esdm_es_irq.set_entropy_rate(0);
+			esdm_es_mgr_irq_reset();
+		}
 
 		/* Requested bits */
 		data &= ESDM_ES_MGR_REQ_BITS_MASK;
@@ -75,7 +84,7 @@ int esdm_es_mgr_irq_ioctl(unsigned int cmd, unsigned long arg)
 			esdm_requested_irq_bits = data;
 		}
 
-		if (data2 > 0)
+		if (!disable_entropy_rate && data2 > 0)
 			esdm_es_irq.set_entropy_rate(data2);
 
 		break;

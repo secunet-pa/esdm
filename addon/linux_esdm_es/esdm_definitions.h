@@ -34,6 +34,7 @@
 
 /* low 9 bits - can set 512 bits of entropy max */
 #define ESDM_ES_MGR_REQ_BITS_MASK 0x1ff
+#define ESDM_ES_MGR_ENTROPY_RATE_DISABLE_BIT 0x40000000
 #define ESDM_ES_MGR_RESET_BIT 0x80000000
 
 /****************************** Helper code ***********************************/
