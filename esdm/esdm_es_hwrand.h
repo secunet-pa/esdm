@@ -27,6 +27,10 @@
 
 extern struct esdm_es_cb esdm_es_hwrand;
 
+#ifdef ESDM_TESTMODE
+void esdm_hwrand_set_fd(int fd);
+#endif
+
 #endif /* ESDM_ES_HWRAND */
 
 #endif /* _ESDM_ES_HWRAND_H */

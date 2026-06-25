@@ -45,3 +45,15 @@ if get_option('es_sched').enabled()
 
 	test('ES Scheduler', es_sched_tester, timeout: 70)
 endif
+
+if get_option('es_hwrand').enabled()
+	es_hwrand_tester = executable(
+		'es_hwrand_tester',
+		[ 'es_hwrand_test.c' ],
+		dependencies: dependencies_server,
+		include_directories: include_dirs_server,
+		link_with: esdm_static_lib,
+	)
+
+	test('ES HWRAND', es_hwrand_tester)
+endif
