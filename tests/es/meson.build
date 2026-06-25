@@ -19,7 +19,15 @@ if get_option('es_cpu').enabled()
 		link_with: esdm_static_lib,
 	)
 
+	s390_cpu_runtime_tester = executable(
+		's390_cpu_runtime_tester',
+		[ 's390_cpu_runtime_test.c' ],
+		dependencies: dependencies_server,
+		include_directories: include_dirs_server,
+	)
+
 	test('ES CPU', es_cpu_tester)
+	test('ES CPU s390 runtime gating', s390_cpu_runtime_tester)
 endif
 
 if get_option('es_kernel').enabled()

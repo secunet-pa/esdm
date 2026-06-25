@@ -38,6 +38,14 @@ static uint32_t esdm_cpu_data_multiplier = 0;
 
 static int esdm_cpu_init(void)
 {
+	if (!cpu_es_available()) {
+		esdm_logger(LOGGER_DEBUG, LOGGER_C_ES,
+			    "CPU entropy source not available at runtime\n");
+		esdm_config_es_cpu_entropy_rate_set(0);
+		esdm_cpu_data_multiplier = 1;
+		return 0;
+	}
+
 	esdm_cpu_data_multiplier = cpu_es_multiplier();
 	if (!esdm_cpu_data_multiplier)
 		esdm_cpu_data_multiplier = 1;
@@ -84,6 +92,7 @@ static uint32_t esdm_get_cpu_data(uint8_t *outbuf, uint32_t requested_bits)
 		if (!cpu_es_get((unsigned long *)(outbuf + i))) {
 #pragma GCC diagnostic pop
 			esdm_config_es_cpu_entropy_rate_set(0);
+			memset_secure(outbuf, 0, requested_bits >> 3);
 			return 0;
 		}
 	}
@@ -238,6 +247,13 @@ static void esdm_cpu_get(struct entropy_es *eb_es, uint32_t requested_bits,
 {
 	uint32_t ent_bits, multiplier = esdm_cpu_multiplier();
 
+	if (!cpu_es_available()) {
+		esdm_config_es_cpu_entropy_rate_set(0);
+		memset_secure(eb_es->e, 0, sizeof(eb_es->e));
+		eb_es->e_bits = 0;
+		return;
+	}
+
 	if (multiplier <= 1) {
 		ent_bits = esdm_get_cpu_data(eb_es->e, requested_bits);
 	} else {
@@ -271,7 +287,7 @@ static void esdm_cpu_es_state(char *buf, size_t buflen)
 static bool esdm_cpu_active(void)
 {
 #ifdef ESDM_CPU_ES_IMPLEMENTED
-	return true;
+	return cpu_es_available();
 #else
 	return false;
 #endif

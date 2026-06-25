@@ -24,28 +24,33 @@
 
 #include <sys/auxv.h>
 
+#include "atomic.h"
 #include "bool.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
 
 #define PPC_DARN_ERR 0xFFFFFFFFFFFFFFFFul
-static inline int darn_available(void)
+static inline bool cpu_es_available(void)
 {
-	unsigned long c = getauxval(AT_HWCAP2);
+	static atomic_t darn_avail = ATOMIC_INIT(-1);
+	unsigned long c;
+	int avail = atomic_read(&darn_avail);
 
-	return !!(c & PPC_FEATURE2_DARN);
+	if (avail > -1)
+		return !!avail;
+
+	c = getauxval(AT_HWCAP2);
+	avail = !!(c & PPC_FEATURE2_DARN);
+	atomic_set(&darn_avail, avail);
+	return !!avail;
 }
 
 static inline bool cpu_es_get(unsigned long *buf)
 {
 	unsigned long val;
 	unsigned int i;
-	static int darn_avail = -1;
 
-	if (darn_avail == -1) {
-		darn_avail = darn_available();
-	}
-	if (!darn_avail)
+	if (!cpu_es_available())
 		return false;
 
 	/*

@@ -35,6 +35,11 @@
 
 #include "bool.h"
 
+static inline bool cpu_es_available(void)
+{
+	return false;
+}
+
 static inline bool cpu_es_get(unsigned long *buf)
 {
 	(void)buf;
