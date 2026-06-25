@@ -14,6 +14,16 @@ sha512_tester = executable(
 		link_with: esdm_static_lib,
 	)
 
+if get_option('hash_sha3_512').enabled()
+	sha3_512_tester = executable(
+			'sha3_512_tester',
+			[ 'sha3_512_tester.c' ],
+			dependencies: dependencies_server,
+			include_directories: include_dirs_server,
+			link_with: esdm_static_lib,
+		)
+endif
+
 hmac_sha2_256_tester = executable(
 		'hmac_sha2_256_tester',
 		[ 'hmac_sha2_256_tester.c' ],
@@ -32,6 +42,9 @@ hmac_sha2_512_tester = executable(
 
 test('SHA256', sha256_tester)
 test('SHA512', sha512_tester)
+if get_option('hash_sha3_512').enabled()
+	test('SHA3-512', sha3_512_tester)
+endif
 
 test('HMAC SHA256', hmac_sha2_256_tester)
 test('HMAC SHA512', hmac_sha2_512_tester)

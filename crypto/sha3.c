@@ -264,24 +264,6 @@ static inline void sha3_fill_state(struct esdm_hash_state *ctx,
 	}
 }
 
-static inline int sha3_aligned(const uint8_t *ptr, uint32_t alignmask)
-{
-	if ((uintptr_t)ptr & alignmask)
-		return 0;
-	return 1;
-}
-
-static inline void sha3_fill_state_aligned(struct esdm_hash_state *ctx,
-					   const uint64_t *in)
-{
-	unsigned int i;
-
-	for (i = 0; i < ctx->rword; i++) {
-		ctx->state[i] ^= *in;
-		in++;
-	}
-}
-
 static void keccak_absorb(struct esdm_hash_state *ctx, const uint8_t *in,
 			  size_t inlen)
 {
@@ -318,23 +300,9 @@ static void keccak_absorb(struct esdm_hash_state *ctx, const uint8_t *in,
 	}
 
 	/* Perform a transformation of full block-size messages */
-	if (sha3_aligned(in, sizeof(uint64_t) - 1)) {
-		for (; inlen >= ctx->r; inlen -= ctx->r, in += ctx->r) {
-			/* 
-			 * We can ignore the alignment warning as we checked
-			 * for proper alignment.
-			 */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wcast-align"
-			sha3_fill_state_aligned(ctx, (uint64_t *)in);
-#pragma GCC diagnostic pop
-			keccakp_1600(ctx->state);
-		}
-	} else {
-		for (; inlen >= ctx->r; inlen -= ctx->r, in += ctx->r) {
-			sha3_fill_state(ctx, in);
-			keccakp_1600(ctx->state);
-		}
+	for (; inlen >= ctx->r; inlen -= ctx->r, in += ctx->r) {
+		sha3_fill_state(ctx, in);
+		keccakp_1600(ctx->state);
 	}
 
 	/* If we have data left, copy it into the partial block buffer */
@@ -360,10 +328,7 @@ static void keccak_squeeze(struct esdm_hash_state *ctx, uint8_t *digest)
 
 		ctx->squeeze_more = 1;
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wcast-align"
-		sha3_fill_state_aligned(ctx, (uint64_t *)ctx->partial);
-#pragma GCC diagnostic pop
+		sha3_fill_state(ctx, ctx->partial);
 	}
 
 	while (digest_len) {
