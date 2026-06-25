@@ -11,6 +11,7 @@
 #include <crypto/drbg.h>
 #include <linux/esdm_sched.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/random.h>
 
 #include "esdm_es_mgr_cb.h"
@@ -54,6 +55,12 @@ static DEFINE_PER_CPU(u32, esdm_sched_array_wp) = 0;
 /* two seed buffers, in case wp < rp, one if wp > rp */
 static DEFINE_PER_CPU(struct drbg_string, esdm_sched_seed_data_0);
 static DEFINE_PER_CPU(struct drbg_string, esdm_sched_seed_data_1);
+/*
+ * Extraction seeds the DRBG with direct pointers into esdm_sched_array.
+ * Serialize reset against the full extraction so reset cannot zero those
+ * arrays while the DRBG still consumes the referenced events.
+ */
+static DEFINE_MUTEX(esdm_sched_lock);
 
 void __init esdm_sched_es_init(bool highres_timer)
 {
@@ -129,6 +136,8 @@ static void esdm_sched_reset(void)
 {
 	int cpu;
 
+	mutex_lock(&esdm_sched_lock);
+
 	/* Trigger GCD calculation anew. */
 	esdm_gcd_set(0);
 
@@ -140,13 +149,18 @@ static void esdm_sched_reset(void)
 		*per_cpu_ptr(&esdm_sched_last_timestamp, cpu) = 0;
 	}
 
+	mutex_unlock(&esdm_sched_lock);
+
 	/* keep DRBG state, as it will not output anything, until a reseed
 	 * as the counters were set to zero */
 }
 
 /* process events and return one DRBG output block
  *
- * Length is capped with DRBG's security strength */
+ * Caller must hold esdm_sched_lock so reset cannot invalidate the seed-list
+ * pointers into the per-CPU scheduler arrays while the DRBG consumes them.
+ * Length is capped with DRBG's security strength.
+ */
 static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 					  u32 *returned_bits)
 {
@@ -329,6 +343,8 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 		return;
 	}
 
+	mutex_lock(&esdm_sched_lock);
+
 	/*
 	 * Only deliver, when at least all requested blocks are available, one compress osr for the
 	 * default case (no initialize with additional 64 Bit) is already counted in esdm_sched_avail_entropy()
@@ -337,7 +353,7 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 	if (esdm_sched_avail_entropy(0) <
 	    full_blocks * esdm_security_strength +
 		    full_blocks * esdm_compress_osr()) {
-		return;
+		goto out;
 	}
 
 	done = 0;
@@ -358,6 +374,7 @@ static void esdm_sched_pool_extract(struct entropy_buf *eb, u32 requested_bits)
 	eb->e_bits = requested_bits;
 
 out:
+	mutex_unlock(&esdm_sched_lock);
 	return;
 }
 
