@@ -225,7 +225,7 @@ testdirs = [
 	'tests/es',
 	'tests/esdm',
 	'tests/getrandom',
-	#'tests/misc',
+	'tests/misc',
 	'tests/rpc_client',
 	]
 if get_option('openssl-rand-provider').enabled()

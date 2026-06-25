@@ -26,12 +26,13 @@ endif
 
 conf_data = configuration_data()
 
+effective_sp80090c_mode = get_option('sp80090c') or get_option('fips140')
+
 conf_data.set('ESDM_SYSTEMD_SUPPORT', get_option('systemd').enabled())
 
-conf_data.set('ESDM_OVERSAMPLE_ENTROPY_SOURCES',
-	      get_option('sp80090c') or get_option('fips140'))
+conf_data.set('ESDM_OVERSAMPLE_ENTROPY_SOURCES', effective_sp80090c_mode)
 conf_data.set('ESDM_AIS2031_NTG1_SEEDING_STRATEGY', get_option('ais2031'))
-if get_option('sp80090c') or get_option('fips140')
+if effective_sp80090c_mode
 	conf_data.set('ESDM_SEED_BUFFER_INIT_ADD_BITS', 128)
 	conf_data.set('ESDM_OVERSAMPLE_ES_BITS', 64)
 else
@@ -102,10 +103,11 @@ conf_data.set('ESDM_JENT_ALL_CACHES',
 	      get_option('es_jent_all_caches').enabled())
 
 # Async per-ES buffering (es_buf) is incompatible with SP800-90C oversampled
-# seeding by default. When sp80090c is set, zero out every ESDM_*_ENTROPY_BLOCKS
-# count so esdm_es_buf compiles out of all ES sources. The es_buf_force option
-# overrides this and keeps the per-ES counts honored.
-disable_es_buf = get_option('sp80090c') and not get_option('es_buf_force')
+# seeding by default. When the effective SP800-90C mode is enabled, zero out
+# every ESDM_*_ENTROPY_BLOCKS count so esdm_es_buf compiles out of all ES
+# sources. The es_buf_force option overrides this and keeps the per-ES counts
+# honored.
+disable_es_buf = effective_sp80090c_mode and not get_option('es_buf_force')
 
 # In esdm_es_jent.c the ESDM_JENT_ENTROPY_BLOCKS are divided by 4 and yet
 # need to result in a value larger than zero
