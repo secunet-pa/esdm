@@ -24,13 +24,14 @@
 #include <string.h>
 #include <time.h>
 
+#include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/provider.h>
-#include <openssl/core_names.h>
 
 #include "config.h"
 #include "bool.h"
+#include "esdm_config.h"
 #include "esdm_crypto.h"
 #include "esdm_openssl.h"
 #include "esdm_logger.h"
@@ -169,6 +170,27 @@ struct esdm_openssl_drng_state {
 	unsigned int strength;
 	int seeded;
 };
+
+static int esdm_openssl_drbg_fetch(EVP_RAND **rand, const char *name)
+{
+	const char *errstr = "no OpenSSL error reported";
+	unsigned long err = 0;
+	char errbuf[256];
+
+	*rand = EVP_RAND_fetch(NULL, name, NULL);
+	if (!*rand) {
+		err = ERR_get_error();
+		if (err) {
+			ERR_error_string_n(err, errbuf, sizeof(errbuf));
+			errstr = errbuf;
+		}
+		esdm_logger(LOGGER_ERR, LOGGER_C_MD,
+			    "Failed to fetch %s: %s\n", name, errstr);
+		return -EFAULT;
+	}
+
+	return 0;
+}
 
 static int esdm_openssl_drbg_seed_internal(void *drng, const uint8_t *inbuf,
 					   size_t inbuflen, bool test_mode)
@@ -352,6 +374,13 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 
 	state->strength = 256;
 
+	if (esdm_config_fips_enabled()) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_MD,
+			    "OpenSSL backend cannot operate in FIPS mode because it relies on the default-provider TEST-RAND seed source\n");
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
 	rand = EVP_RAND_fetch(NULL, "TEST-RAND", "-fips");
 	CKNULL(rand, -ENOMEM);
 
@@ -369,8 +398,7 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 	}
 
 #ifdef ESDM_OPENSSL_DRNG_CTR
-	rand = EVP_RAND_fetch(NULL, "CTR-DRBG", NULL);
-	CKNULL(rand, -ENOMEM);
+	CKINT(esdm_openssl_drbg_fetch(&rand, "CTR-DRBG"));
 	state->drbg = EVP_RAND_CTX_new(rand, state->seed_source);
 	CKNULL(state->drbg, -ENOMEM);
 
@@ -386,8 +414,7 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 
 #ifdef ESDM_OPENSSL_DRNG_HASH
 	(void)df;
-	rand = EVP_RAND_fetch(NULL, "HASH-DRBG", NULL);
-	CKNULL(rand, -ENOMEM);
+	CKINT(esdm_openssl_drbg_fetch(&rand, "HASH-DRBG"));
 	state->drbg = EVP_RAND_CTX_new(rand, state->seed_source);
 	CKNULL(state->drbg, -ENOMEM);
 
@@ -402,8 +429,7 @@ static int esdm_openssl_drbg_alloc(void **drng, uint32_t sec_strength)
 
 #ifdef ESDM_OPENSSL_DRNG_HMAC
 	(void)df;
-	rand = EVP_RAND_fetch(NULL, "HMAC-DRBG", NULL);
-	CKNULL(rand, -ENOMEM);
+	CKINT(esdm_openssl_drbg_fetch(&rand, "HMAC-DRBG"));
 	state->drbg = EVP_RAND_CTX_new(rand, state->seed_source);
 	CKNULL(state->drbg, -ENOMEM);
 
