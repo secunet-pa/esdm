@@ -103,8 +103,13 @@ static u32 esdm_sched_avail_entropy(u32 __unused)
 		return 0;
 
 	for_each_online_cpu (cpu) {
+		/*
+		 * Pair with the release publication in esdm_sched_array_add() so
+		 * available events are not credited before their ring-buffer slots
+		 * are visible to this CPU.
+		 */
+		w_pos = smp_load_acquire(per_cpu_ptr(&esdm_sched_array_wp, cpu));
 		r_pos = READ_ONCE(*per_cpu_ptr(&esdm_sched_array_rp, cpu));
-		w_pos = READ_ONCE(*per_cpu_ptr(&esdm_sched_array_wp, cpu));
 
 		events += (w_pos >= r_pos) ?
 				  w_pos - r_pos :
@@ -187,7 +192,11 @@ static bool esdm_sched_pool_extract_block(uint8_t *block, size_t partial_len,
 		if (collected_events >= requested_events)
 			break;
 
-		w_pos = READ_ONCE(*per_cpu_ptr(&esdm_sched_array_wp, cpu));
+		/*
+		 * Pair with the release publication in esdm_sched_array_add() before
+		 * consuming ring-buffer slots as fresh scheduler entropy.
+		 */
+		w_pos = smp_load_acquire(per_cpu_ptr(&esdm_sched_array_wp, cpu));
 		r_pos = smp_load_acquire(
 			per_cpu_ptr(&esdm_sched_array_rp, cpu));
 
@@ -479,7 +488,7 @@ int __init esdm_es_sched_module_init(void)
 	{
 		u64 **sched_array_cpu = per_cpu_ptr(&esdm_sched_array, cpu);
 		*sched_array_cpu =
-			kmalloc(ESDM_DATA_NUM_VALUES * sizeof(u64), GFP_KERNEL);
+			kzalloc(ESDM_DATA_NUM_VALUES * sizeof(u64), GFP_KERNEL);
 		if (!(*sched_array_cpu))
 			goto free_mem;
 	}
