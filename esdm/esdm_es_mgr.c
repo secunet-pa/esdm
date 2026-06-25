@@ -534,7 +534,9 @@ uint32_t esdm_entropy_rate_eb(struct entropy_buf *eb)
 /* Mark one DRNG as not fully seeded */
 void esdm_unset_fully_seeded(struct esdm_drng *drng)
 {
+	mutex_w_lock(&drng->lock);
 	drng->fully_seeded = false;
+	mutex_w_unlock(&drng->lock);
 	esdm_pool_all_nodes_seeded(false);
 
 	/*
