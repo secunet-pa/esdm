@@ -1,3 +1,11 @@
+esdm_leancrypto_selftest_test = executable(
+	'esdm_leancrypto_selftest_test',
+	[ 'esdm_leancrypto_selftest_test.c' ],
+	include_directories: [ include_directories('.'), include_dirs_server ],
+)
+
+test('ESDM Leancrypto backend self-tests', esdm_leancrypto_selftest_test)
+
 if get_option('esdm-server').enabled()
 	esdm_status_test = executable(
 		'esdm_status_test',

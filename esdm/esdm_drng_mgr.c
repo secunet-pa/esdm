@@ -95,7 +95,7 @@ const struct esdm_drng_cb *esdm_default_drng_cb =
 #elif defined(ESDM_GNUTLS)
 	&esdm_gnutls_drbg_cb;
 #elif defined(ESDM_LEANCRYPTO)
-	&esdm_leancrypto_drbg_cb;
+	&esdm_builtin_chacha20_cb;
 #elif defined(ESDM_OPENSSL)
 	&esdm_openssl_drbg_cb;
 #else

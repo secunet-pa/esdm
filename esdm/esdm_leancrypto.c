@@ -25,6 +25,7 @@
 #include "esdm_crypto.h"
 #include "esdm_leancrypto.h"
 #include "esdm_logger.h"
+#include "ret_checkers.h"
 
 #define ESDM_LEANCRYPTO_HASH lc_sha3_512
 
@@ -86,8 +87,36 @@ static void esdm_leancrypto_hash_desc_zero(void *hash)
 
 static int esdm_leancrypto_hash_selftest(void)
 {
-	/* leancrypto automatically self-tests the implementation */
-	return 0;
+	static const uint8_t msg_512[] = { 0x82, 0xD9, 0x19 };
+	static const uint8_t exp_512[] = {
+		0x76, 0x75, 0x52, 0x82, 0xA9, 0xC5, 0x0A, 0x67, 0xFE, 0x69,
+		0xBD, 0x3F, 0xCE, 0xFE, 0x12, 0xE7, 0x1D, 0xE0, 0x4F, 0xA2,
+		0x51, 0xC6, 0x7E, 0x9C, 0xC8, 0x5C, 0x7F, 0xAB, 0xC6, 0xCC,
+		0x89, 0xCA, 0x9B, 0x28, 0x88, 0x3B, 0x2A, 0xDB, 0x22, 0x84,
+		0x69, 0x5D, 0xD0, 0x43, 0x77, 0x55, 0x32, 0x19, 0xC8, 0xFD,
+		0x07, 0xA9, 0x4C, 0x29, 0xD7, 0x46, 0xCC, 0xEF, 0xB1, 0x09,
+		0x6E, 0xDE, 0x42, 0x91
+	};
+	uint8_t act[sizeof(exp_512)];
+	void *hash = NULL;
+	int ret = -EFAULT;
+
+	CKINT(esdm_leancrypto_hash_alloc(&hash));
+	CKINT(esdm_leancrypto_hash_init(hash));
+	CKINT(esdm_leancrypto_hash_update(hash, msg_512, sizeof(msg_512)));
+	CKINT(esdm_leancrypto_hash_final(hash, act));
+
+	if (memcmp(act, exp_512, sizeof(exp_512))) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	ret = 0;
+
+out:
+	if (hash)
+		esdm_leancrypto_hash_dealloc(hash);
+	return ret;
 }
 
 const struct esdm_hash_cb esdm_leancrypto_hash_cb = {
@@ -151,11 +180,12 @@ static const char *esdm_leancrypto_drbg_name(void)
 
 static int esdm_leancrypto_drbg_selftest(void)
 {
-	/* leancrypto automatically self-tests the implementation */
-	return 0;
+	esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+		    "Leancrypto XDRBG self-test unavailable without a backend KAT or status API\n");
+	return -EOPNOTSUPP;
 }
 
-const struct esdm_drng_cb esdm_leancrypto_drbg_cb = {
+static const struct esdm_drng_cb esdm_leancrypto_drbg_cb = {
 	.drng_name = esdm_leancrypto_drbg_name,
 	.drng_selftest = esdm_leancrypto_drbg_selftest,
 	.drng_alloc = esdm_leancrypto_drbg_alloc,
