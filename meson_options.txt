@@ -574,6 +574,7 @@ When disabled, the entropy sources are always queried sequentially.
 ''')
 
 option('drng_reseed_threshold_bits', type: 'integer', value: 0xffffffff,
+       min: 0, max: 0xffffffff,
        description: '''Besides request count based reseeding, this option can
        be used to enable request size (Bit) based reseeding. Set this to
        UINT32_MAX (0xffffffff) to disable it (default).
@@ -593,6 +594,7 @@ option('drng_reseed_threshold_bits', type: 'integer', value: 0xffffffff,
        ''')
 
 option('drng_max_reseed_bits', type: 'integer', value: 0xffffffff,
+       min: 0, max: 0xffffffff,
        description: '''This sets the maximum number of output/request bits before
        the DRNG instances become loose their fully seeded state without
        successful reseeding.
