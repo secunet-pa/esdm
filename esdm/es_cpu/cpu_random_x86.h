@@ -29,6 +29,7 @@
 #include "esdm_logger.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
+#define ESDM_CPU_ES_AVAILABLE_DEFINED
 
 #define RDRAND_RETRY_LOOPS 10
 
@@ -143,6 +144,11 @@ static inline bool cpu_es_x86_rdrand(unsigned long *buf)
 	}
 
 	return true;
+}
+
+static inline bool cpu_es_available(void)
+{
+	return !!(rdseed_available() || rdrand_available());
 }
 
 static inline bool cpu_es_get(unsigned long *buf)

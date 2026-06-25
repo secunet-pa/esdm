@@ -22,9 +22,12 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -159,6 +162,43 @@ static int esdm_es_monitor_thread(void *data)
 
 	arg->rc = esdm_es[arg->es_idx]->monitor_es();
 	return arg->rc;
+}
+
+#define ESDM_GETRANDOM_RETRY_LOOPS 1000
+#define ESDM_GETRANDOM_RETRY_NS 1000000
+
+static inline ssize_t esdm_getrandom_fallback(uint8_t *buffer, size_t bufferlen)
+{
+	struct timespec delay = { .tv_sec = 0, .tv_nsec = ESDM_GETRANDOM_RETRY_NS };
+	ssize_t ret, totallen = 0;
+	unsigned int retries = 0;
+
+	if (bufferlen > INT_MAX)
+		return -EINVAL;
+
+	do {
+#ifdef USE_GLIBC_GETRANDOM
+		ret = getrandom(buffer, bufferlen, GRND_NONBLOCK);
+#else
+		ret = syscall(__NR_getrandom, buffer, bufferlen, GRND_NONBLOCK);
+#endif
+		if (ret > 0) {
+			bufferlen -= (size_t)ret;
+			buffer += ret;
+			totallen += ret;
+			retries = 0;
+			continue;
+		}
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret < 0 && errno == EAGAIN && retries++ < ESDM_GETRANDOM_RETRY_LOOPS) {
+			nanosleep(&delay, NULL);
+			continue;
+		}
+		return ((ret < 0) ? -errno : totallen);
+	} while (bufferlen);
+
+	return totallen;
 }
 
 #ifdef ESDM_ES_PARALLEL_FETCH
@@ -724,7 +764,6 @@ int esdm_es_mgr_initialize(void)
 		unsigned long
 			data[(ESDM_MAX_DIGESTSIZE / sizeof(unsigned long))];
 	} seed __aligned(ESDM_KCAPI_ALIGN);
-	struct timespec timeval;
 	char *pers_string = NULL;
 	size_t pers_length = 0;
 	unsigned int i;
@@ -750,9 +789,19 @@ int esdm_es_mgr_initialize(void)
 	seed.time = time(NULL);
 
 	for (i = 0; i < ARRAY_SIZE(seed.data); i++) {
-		if (!cpu_es_get(&(seed.data[i]))) {
-			clock_gettime(CLOCK_REALTIME, &timeval);
-			seed.data[i] = (unsigned long)timeval.tv_nsec;
+		ssize_t rc;
+
+		if (cpu_es_available() && cpu_es_get(&(seed.data[i])))
+			continue;
+
+		rc = esdm_getrandom_fallback((uint8_t *)&seed.data[i],
+					      sizeof(seed.data[i]));
+		if (rc != (ssize_t)sizeof(seed.data[i])) {
+			ret = (rc < 0) ? (int)rc : -EIO;
+			esdm_logger(LOGGER_ERR, LOGGER_C_ES,
+				    "Unable to obtain startup fallback randomness: %zd\n",
+				    rc);
+			goto out;
 		}
 	}
 

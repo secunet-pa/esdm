@@ -27,6 +27,7 @@
 #include "bool.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
+#define ESDM_CPU_ES_AVAILABLE_DEFINED
 
 #define PPC_DARN_ERR 0xFFFFFFFFFFFFFFFFul
 static inline int darn_available(void)
@@ -36,16 +37,17 @@ static inline int darn_available(void)
 	return !!(c & PPC_FEATURE2_DARN);
 }
 
+static inline bool cpu_es_available(void)
+{
+	return !!darn_available();
+}
+
 static inline bool cpu_es_get(unsigned long *buf)
 {
 	unsigned long val;
 	unsigned int i;
-	static int darn_avail = -1;
 
-	if (darn_avail == -1) {
-		darn_avail = darn_available();
-	}
-	if (!darn_avail)
+	if (!cpu_es_available())
 		return false;
 
 	/*

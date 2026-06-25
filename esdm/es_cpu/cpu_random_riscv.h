@@ -23,33 +23,131 @@
 #if defined(__riscv)
 
 #include <stdint.h>
+#include <string.h>
+#include <sys/auxv.h>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+#if defined(__has_include)
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
+#if __has_include(<asm/hwprobe.h>)
+#include <asm/hwprobe.h>
+#endif
+#endif
+
+#include "atomic.h"
 #include "bool.h"
 
 #define ESDM_CPU_ES_IMPLEMENTED
+#define ESDM_CPU_ES_AVAILABLE_DEFINED
 
-static inline uint32_t riscv_seed(void)
+static inline int riscv_seed_available_hwprobe(void)
 {
-	uint32_t data;
+#if defined(__linux__) && defined(__NR_riscv_hwprobe) && \
+	defined(RISCV_HWPROBE_KEY_IMA_EXT_0) && defined(RISCV_HWPROBE_EXT_ZKR)
+	struct riscv_hwprobe pair = {
+		.key = RISCV_HWPROBE_KEY_IMA_EXT_0,
+	};
 
-	__asm__ __volatile__("csrrw %0, 0x015, x0" : "=r"(data));
+	if (syscall(__NR_riscv_hwprobe, &pair, 1, 0, NULL, 0) != 0)
+		return -1;
 
-	return data;
+	return !!(pair.value & RISCV_HWPROBE_EXT_ZKR);
+#else
+	return -1;
+#endif
+}
+
+static inline int riscv_seed_available_auxv(void)
+{
+	unsigned long hwcap = getauxval(AT_HWCAP);
+
+#if defined(HWCAP_RISCV_ZKR)
+	return !!(hwcap & HWCAP_RISCV_ZKR);
+#elif defined(HWCAP_ISA_ZKR)
+	return !!(hwcap & HWCAP_ISA_ZKR);
+#elif defined(COMPAT_HWCAP_ISA_ZKR)
+	return !!(hwcap & COMPAT_HWCAP_ISA_ZKR);
+#else
+	(void)hwcap;
+	return -1;
+#endif
+}
+
+static inline int riscv_seed_available(void)
+{
+	static atomic_t riscv_seed_avail = ATOMIC_INIT(-1);
+	int avail = atomic_read(&riscv_seed_avail);
+
+	if (avail > -1)
+		return avail;
+
+	avail = riscv_seed_available_hwprobe();
+	if (avail < 0)
+		avail = riscv_seed_available_auxv();
+	if (avail < 0)
+		avail = false;
+
+	if (atomic_cmpxchg(&riscv_seed_avail, -1, avail) != -1)
+		avail = atomic_read(&riscv_seed_avail);
+
+	return avail;
+}
+
+static inline bool cpu_es_available(void)
+{
+	return !!riscv_seed_available();
+}
+
+#define RISCV_SEED_RETRY_LOOPS 128
+#define RISCV_SEED_ENTROPY_MASK UINT32_C(0x0000ffff)
+#define RISCV_SEED_OPST_MASK UINT32_C(0xc0000000)
+#define RISCV_SEED_OPST_ES16 UINT32_C(0x80000000)
+
+static inline bool riscv_seed_try(uint32_t *data)
+{
+	uint32_t seed;
+
+	__asm__ __volatile__("csrrw %0, 0x015, x0" : "=r"(seed));
+
+	if ((seed & RISCV_SEED_OPST_MASK) != RISCV_SEED_OPST_ES16)
+		return false;
+
+	*data = seed & RISCV_SEED_ENTROPY_MASK;
+	return true;
 }
 
 static inline bool cpu_es_get(unsigned long *buf)
 {
-	unsigned int i = 0;
+	uint32_t seed[sizeof(unsigned long) / sizeof(uint32_t)];
+	unsigned int i, retry;
 
-	for (i = 0; i < sizeof(unsigned long);
-	     i += sizeof(uint32_t), buf += sizeof(uint32_t))
-		*buf = riscv_seed();
+	if (!cpu_es_available())
+		return false;
 
+	for (i = 0; i < (sizeof(seed) / sizeof(seed[0])); i++) {
+		for (retry = 0; retry < RISCV_SEED_RETRY_LOOPS; retry++) {
+			if (riscv_seed_try(&seed[i]))
+				break;
+		}
+		if (retry == RISCV_SEED_RETRY_LOOPS)
+			return false;
+	}
+
+	memcpy(buf, seed, sizeof(*buf));
 	return true;
 }
 
 static inline unsigned int cpu_es_multiplier(void)
 {
+	if (!cpu_es_available())
+		return 1;
+
 	/*
 	 * riscv-crypto-spec-scalar-1.0.0-rc6.pdf section 4.2 defines
 	 * this requirement.
