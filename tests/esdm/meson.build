@@ -63,6 +63,16 @@ if get_option('esdm-server').enabled()
 		dependencies: dependencies_server,
 	)
 
+	if get_option('fips140')
+		fips_post_integrity_module_test = executable(
+			'fips_post_integrity_module_test',
+			[ 'fips_post_integrity_module_test.c' ],
+			include_directories: include_dirs_server,
+			link_with: esdm_lib,
+			dependencies: dependencies_server,
+		)
+	endif
+
 	test('ESDM API call esdm_status', esdm_status_test)
 	test('ESDM API call esdm_version', esdm_version_test)
 	test('ESDM API call esdm_get_random_bytes_full', esdm_get_random_bytes_full_test)
@@ -130,4 +140,10 @@ if get_option('esdm-server').enabled()
 		args : [ '1' ],
 		timeout: 300,
 		is_parallel: false)
+
+	if get_option('fips140')
+		test('ESDM FIPS POST verifies module image',
+			fips_post_integrity_module_test,
+			is_parallel: false)
+	endif
 endif

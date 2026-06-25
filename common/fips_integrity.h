@@ -20,12 +20,15 @@
 #ifndef ESDM_FIPS_INTEGRITY_H
 #define ESDM_FIPS_INTEGRITY_H
 
+#include "visibility.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-int fips_create_checkfile(const char *checkfile, const char *targetfile);
-int fips_post_integrity(const char *pathname);
+DSO_PUBLIC int fips_create_checkfile(const char *checkfile,
+				     const char *targetfile);
+DSO_PUBLIC int fips_post_integrity(const char *pathname);
 
 #ifdef __cplusplus
 }

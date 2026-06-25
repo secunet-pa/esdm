@@ -106,6 +106,13 @@ endif
 
 dependencies = [ dependency('libprotobuf-c'), dependency('threads') ]
 
+if get_option('fips140')
+	dl_dep = cc.find_library('dl', required: false)
+	if dl_dep.found()
+		dependencies += [ dl_dep ]
+	endif
+endif
+
 pkgconfig = import('pkgconfig')
 
 include_user_files = [ ]
