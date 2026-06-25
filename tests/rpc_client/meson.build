@@ -52,6 +52,16 @@ if get_option('esdm-server').enabled()
 			link_with: [ esdm_common_static_lib, esdm_rpc_client_lib ]
 		)
 
+	rpc_status_zero_len_test = executable(
+			'rpc_status_zero_len_test',
+			[ service_rpc_src,
+			  files('../../service-rpc/server/esdm_rpc_status_s.c'),
+			  'rpc_status_zero_len_test.c' ],
+			include_directories: include_dirs_server,
+			dependencies: [ dependencies_server ],
+			link_with: [ esdm_static_lib ]
+		)
+
 	rpc_ent_lvl_test = executable(
 			'rpc_ent_lvl_test',
 			[ esdm_tester_common, 'rpc_ent_lvl.c' ],
@@ -95,6 +105,9 @@ if get_option('esdm-server').enabled()
 
 	test('RPC call status_test', rpc_status_test,
 		env: [ tester_esdm_env ],
+		is_parallel: false)
+
+	test('RPC status rejects zero-length request', rpc_status_zero_len_test,
 		is_parallel: false)
 
 	test('RPC call ent_lvl_test', rpc_ent_lvl_test,
