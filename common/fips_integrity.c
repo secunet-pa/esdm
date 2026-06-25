@@ -174,26 +174,12 @@ static int process_checkfile(const char *checkfile, const char *targetfile)
 
 	file = strcmp(checkfile, "-") ? fopen(checkfile, "r") : stdin;
 	if (!file) {
+		ret = -errno;
 		fprintf(stderr,
 			FIPS_INTEGRITY_LOGGER_PREFIX
-			"Cannot open file %s, creating it\n",
-			checkfile);
-
-		if (fips_create_checkfile(checkfile, targetfile)) {
-			fprintf(stderr,
-				FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot create file %s\n",
-				checkfile);
-			goto out;
-		}
-		file = fopen(checkfile, "r");
-		if (!file) {
-			fprintf(stderr,
-				FIPS_INTEGRITY_LOGGER_PREFIX
-				"Cannot open file %s\n",
-				checkfile);
-			goto out;
-		}
+			"Cannot open file %s: %s\n",
+			checkfile, strerror(errno));
+		goto out;
 	}
 
 	ret = mmap_file(targetfile, &memblock, &size);
